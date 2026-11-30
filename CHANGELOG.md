@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
+## [V0.61.0-NNUE] - 2026-11-30
+
+- **Net `r6r5mix2gh512w02`**: same width (2×512), WDL 0.2 and trainer as `r5rnd1gh512w02` (v0.60.0-NNUE), trained
+  for 200 superbatches on **2.13 billion positions**: the 1.02 billion of v0.60.0 plus 1.11 billion new self-play
+  positions scored by v0.60.x itself (`rip-datagen`, `--nodes 1000`, `--sample 0.33`, random openings). The
+  engine names it as `info string NNUE net r6r5mix2gh512w02`; search unchanged.
+- **Against v0.60.0-NNUE: SPRT [0, 5] H1 after 1,007 games at 1s + 150ms, +33.3 Elo, paired 95% [+19.6, +47.0];
+  control at 10s + 1s: +16.3 Elo, [+5.3, +27.4]** over 1,000 games, no time losses. The gain at the longer
+  control is about half the short-control one.
+- Final training loss 0.008402, 2.6% above v0.60.0's net at the same point of the learning-rate schedule; the
+  new labels come from a stronger search, so the loss of two different sets does not rank the nets.
+- Release build tree-identical to the measured candidate (100/100 positions on both opening pools at depth 10).
+
+
+
 ## [V0.60.1-NNUE] - 2026-11-24
 
 - **`rip-datagen`: the training-data generator is a binary of its own** next to the engine
