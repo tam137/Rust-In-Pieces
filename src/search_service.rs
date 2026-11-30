@@ -2648,6 +2648,26 @@ mod tests {
 
     /// Builds an isolated engine state so that each search starts from an empty
     /// transposition table and an unset stop flag.
+    /// The search runs on a thread spawned with the default 2 MB stack (`game_handler.rs`), and the
+    /// network accumulators of every ply live on that stack (`AccStack`, about 630 KB at 1024
+    /// neurons). A deep middlegame search on such a thread must finish without overflowing it.
+    #[test]
+    fn a_deep_search_fits_the_two_megabyte_search_thread_stack() {
+        const SEARCH_THREAD_STACK: usize = 2 * 1024 * 1024;
+        let result = std::thread::Builder::new().stack_size(SEARCH_THREAD_STACK).spawn(|| {
+            let service = Service::new();
+            let state = fresh_engine_state();
+            let config = Config::for_tests();
+            let mut board = service.fen.set_fen("r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N2N2/PP2BPPP/R1BQ1RK1 w - - 0 9");
+            let white = board.white_to_move;
+            let mut stats = Stats::new();
+            service.search.get_moves(&mut board, 10, white, &mut stats, &config, &service,
+                &state, std::time::Instant::now(), None, None);
+            stats.created_nodes
+        }).unwrap().join();
+        assert!(result.is_ok_and(|nodes| nodes > 0), "the search overflowed or found nothing");
+    }
+
     fn fresh_engine_state() -> Arc<EngineState> {
         let (tx_log, _rx_log) = std::sync::mpsc::channel();
         Arc::new(EngineState {

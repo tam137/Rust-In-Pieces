@@ -6,9 +6,14 @@ use crate::model::{
 };
 
 pub const NNUE_INPUT_SIZE: usize = 768;   // 64 squares * 6 piece types * 2 colors
-/// Hidden layer neurons per perspective: 512 since v0.60.0-NNUE, or 256 with the Cargo feature
-/// `hidden256` (the width of every release before; for comparison builds).
-pub const NNUE_HIDDEN_SIZE: usize = if cfg!(feature = "hidden256") { 256 } else { 512 };
+/// Hidden layer neurons per perspective: 512 since v0.60.0-NNUE, 256 with the Cargo feature
+/// `hidden256` (the width of every release before) or 1024 with `hidden1024`; both features are
+/// for comparison and measurement builds only.
+pub const NNUE_HIDDEN_SIZE: usize =
+    if cfg!(feature = "hidden256") { 256 } else if cfg!(feature = "hidden1024") { 1024 } else { 512 };
+
+#[cfg(all(feature = "hidden256", feature = "hidden1024"))]
+compile_error!("the Cargo features `hidden256` and `hidden1024` select different network widths; enable at most one");
 pub const NNUE_INPUT_BUCKETS: usize = 10; // King position buckets
 pub const NNUE_OUTPUT_BUCKETS: usize = 8; // Output buckets
 
@@ -81,7 +86,9 @@ pub struct NNUENetwork {
 impl NNUENetwork {
     #[cfg(feature = "hidden256")]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised256.bin");
-    #[cfg(not(feature = "hidden256"))]
+    #[cfg(feature = "hidden1024")]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised1024.bin");
+    #[cfg(not(any(feature = "hidden256", feature = "hidden1024")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised.bin");
 
     pub fn new_empty() -> Self {
@@ -175,7 +182,9 @@ pub const DEFAULT_MODEL_PATH: &str = "eval_models/quantised.bin";
 /// Training-run name of the embedded network, kept next to it in `eval_models/quantised.name`.
 #[cfg(feature = "hidden256")]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised256.name");
-#[cfg(not(feature = "hidden256"))]
+#[cfg(feature = "hidden1024")]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised1024.name");
+#[cfg(not(any(feature = "hidden256", feature = "hidden1024")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised.name");
 
 /// True when `model_path` selects the embedded network rather than a file.
@@ -396,15 +405,36 @@ impl FinnyTable {
 /// The search's accumulator per ply and the Finny table that serves its king-bucket rebuilds. A
 /// slot reads and writes as `acc_stack[ply]`.
 pub struct AccStack {
-    slots: [NNUEAccumulator; crate::search_service::MAX_PLY],
+    slots: AccSlots,
     pub finny: FinnyTable,
 }
 
+/// One accumulator per ply. On the search thread's stack up to 512 neurons (on the heap it measured
+/// 0.5 % slower, Matt-Magie step 103); at 1024 neurons the 630 KB of slots go to the heap, because a
+/// second stack in a test helper plus the search frames overflowed the 2 MB thread stack.
+#[cfg(not(feature = "hidden1024"))]
+type AccSlots = [NNUEAccumulator; crate::search_service::MAX_PLY];
+#[cfg(feature = "hidden1024")]
+type AccSlots = Box<[NNUEAccumulator; crate::search_service::MAX_PLY]>;
+
+#[cfg(not(feature = "hidden1024"))]
+#[inline(always)]
+fn new_acc_slots() -> AccSlots {
+    [NNUEAccumulator::new(); crate::search_service::MAX_PLY]
+}
+
+/// Built on the heap directly: `Box::new` of the array would assemble it on the stack first.
+#[cfg(feature = "hidden1024")]
+fn new_acc_slots() -> AccSlots {
+    vec![NNUEAccumulator::new(); crate::search_service::MAX_PLY].into_boxed_slice().try_into()
+        .unwrap_or_else(|_| unreachable!("the vector has exactly MAX_PLY slots"))
+}
+
 impl AccStack {
-    /// The stack lives on the search thread's stack: about 164 KB at 256 neurons and 315 KB at 512,
-    /// well inside the thread's 2 MB. On the heap it measured 0.5 % slower (Matt-Magie step 103).
+    /// About 164 KB of slots at 256 neurons, 315 KB at 512 (both on the search thread's stack) and
+    /// 630 KB at 1024 (on the heap, see `AccSlots`).
     pub fn new() -> Self {
-        Self { slots: [NNUEAccumulator::new(); crate::search_service::MAX_PLY], finny: FinnyTable::new() }
+        Self { slots: new_acc_slots(), finny: FinnyTable::new() }
     }
 
     /// The child at `child_idx` after `turn`, from the slot at `ply_idx` (step 79, N1), its
@@ -531,7 +561,7 @@ impl NNUEService {
         sum
     }
 
-    /// The 512-neuron network (the default since v0.60.0-NNUE) sums 32-bit chunks of `SCRELU_CHUNK` neurons, each exact as above, in
+    /// The 512-neuron network (the default since v0.60.0-NNUE) and the 1024-neuron one (`hidden1024`) sum 32-bit chunks of `SCRELU_CHUNK` neurons, each exact as above, in
     /// 64 bits: one perspective of 512 saturated neurons already exceeds 32 bits.
     #[cfg(not(feature = "hidden256"))]
     fn screlu_dot(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
@@ -864,7 +894,7 @@ impl NNUEService {
         eval.clamp(i16::MIN as i32, i16::MAX as i32) as i16
     }
 
-    /// The 512-neuron network in 64 bits throughout, free of overflow for any weights the loader accepts
+    /// The 512- and 1024-neuron networks in 64 bits throughout, free of overflow for any weights the loader accepts
     /// (test `a_saturated_network_evaluates_to_the_clamp_bound_without_overflow`). The bound is
     /// symmetric so that the negation for Black cannot overflow either.
     #[cfg(not(feature = "hidden256"))]
@@ -893,8 +923,13 @@ mod tests {
     use crate::fen_service::FenService;
 
     /// The file of the embedded network, for the tests that load it from disk.
-    const EMBEDDED_NET_FILE: &str =
-        if cfg!(feature = "hidden256") { "eval_models/quantised256.bin" } else { "eval_models/quantised.bin" };
+    const EMBEDDED_NET_FILE: &str = if cfg!(feature = "hidden256") {
+        "eval_models/quantised256.bin"
+    } else if cfg!(feature = "hidden1024") {
+        "eval_models/quantised1024.bin"
+    } else {
+        "eval_models/quantised.bin"
+    };
 
     #[test]
     fn test_nnue_model_loading_and_evaluation() {
@@ -978,6 +1013,29 @@ mod tests {
     /// every output weight at the bound +-128. The dot products then exceed 32 bits (per perspective
     /// from 512 neurons on, both summed already at 256), so the sum, the bias and the scaling run in
     /// 64 bits and the result is clamped to `+-i16::MAX`, which negates for Black without overflow.
+    /// The loader expects exactly the file the trainer writes for the built width
+    /// (`suprah-nnue-trainer expected-size N`): 256, 512 (default) or 1024 (feature `hidden1024`).
+    #[test]
+    fn the_load_size_check_matches_the_trainer_for_the_built_width() {
+        let expected = match NNUE_HIDDEN_SIZE {
+            256 => 3_940_928,
+            512 => 7_881_792,
+            1024 => 15_763_520,
+            other => panic!("no trainer size recorded for {other} hidden neurons"),
+        };
+        assert!(NNUENetwork::load_from_bytes(&vec![0u8; expected]).is_ok());
+        assert!(NNUENetwork::load_from_bytes(&vec![0u8; expected - 64]).is_err());
+        assert!(NNUENetwork::load_from_bytes(&vec![0u8; expected + 64]).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "hidden1024")]
+    fn the_hidden1024_feature_builds_1024_neurons_and_embeds_their_net() {
+        assert_eq!(NNUE_HIDDEN_SIZE, 1024);
+        assert_eq!(NNUENetwork::EMBEDDED_NET_BYTES.len(), 15_763_520);
+        assert!(NNUENetwork::load_embedded().is_ok());
+    }
+
     #[test]
     #[cfg(not(feature = "hidden256"))]
     fn a_saturated_network_evaluates_to_the_clamp_bound_without_overflow() {
