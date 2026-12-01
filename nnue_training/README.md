@@ -393,3 +393,39 @@ scripts/nnue_manifest.py nets <mm> [--ref <engine>] [--all]
 
 Games and dropped games come from each part's last log line; for a part that was stopped before
 its target that is the last progress report. Positions are always counted from the files.
+
+## 11. Offline net evaluation (`rip-netcheck`)
+
+`rip-netcheck` scores networks on a held-out test set without playing games (roadmap `task.md`
+section 9, M1). It is a binary of the engine crate (`src/bin/rip-netcheck.rs`, code in
+`src/netcheck/`) and evaluates with the engine's own inference, so its numbers are what the search
+sees. The hidden size is fixed at compile time; a build refuses networks of another width:
+
+```bash
+cargo build --release --bin rip-netcheck                                        # 512 neurons
+cargo build --release --bin rip-netcheck --features hidden256 --target-dir target/h256   # 256
+rip-netcheck eval --data <test set> --net <run>/quantised.bin [--net ...] \
+    [--limit N] [--threads 12] [--nice 19] [--groups] [--json out.json]
+```
+
+The test set is text as `rip-datagen` writes it (`fen | score | result`, White's point of view).
+With `p` the network's and `s` the search's win probability (sigmoid, scale 400), each network gets:
+
+| Column | Meaning |
+| :--- | :--- |
+| `mae_cp` | mean absolute difference to the search score in centipawns; sensitive to outliers |
+| `score_mse1000` | mean `(p - s)^2` x 1000, the trainer's loss at WDL 0.0 |
+| `result_xent` | cross-entropy of `p` against the game result |
+| `wdl0.0`, `wdl0.2`, `wdl0.5` | the trainer's loss at that WDL share, x 1000 |
+| `corr` | Pearson correlation of `p` and `s` |
+
+`--groups` repeats the table per output bucket, per queen class (none / one side / both) and for
+the material configurations of 9.4: opposite-coloured bishops, rook endings (with a rook pawn),
+pawn endings, queen against no queen, rook against minor pieces, and a score of 300 cp or more in
+a drawn game. `--json` writes every group of every network.
+
+**Caveats.** A test position that also occurs in a training set flatters that network, so the test
+set must be cleaned of training positions first (M1, still open). The search scores come from the
+network that generated the test set, which favours networks close to it; the result-based columns
+are free of that. **Not yet validated:** until a column is shown to rank the networks measured in
+games in the order of their Elo, its numbers are a hint and never replace a match.
