@@ -11,6 +11,7 @@ pub mod fen_service;
 pub mod game_handler;
 pub mod magic;
 pub mod model;
+pub mod netcheck;
 pub mod move_gen_service;
 pub mod nnue_prof;
 pub mod nnue_service;
