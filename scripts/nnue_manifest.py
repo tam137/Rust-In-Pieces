@@ -345,6 +345,45 @@ def add_result(manifest, kind, value, when=None):
         {"kind": kind, "value": value, "date": when or datetime.date.today().isoformat()})
 
 
+# --- offline results (rip-netcheck, M1) ---------------------------------------------------------
+
+M1_KIND = "m1"
+# The standard test set of the overview column: the fixed 2 million position sample of the M1 holdout.
+M1_SAMPLE = "m1_test_2m.txt"
+# Ranking metric of the column: the WDL-mixed loss at lambda 0.5 ordered every significant same-width
+# duel of the register correctly in the M1 validation (step N3), the score-only loss 97 %.
+M1_RANK_METRIC = "wdl0.5"
+
+
+def m1_result(report, net, when=None):
+    """The `m1` result of one network of a `rip-netcheck eval --json` report (overall group only)."""
+    g = net["groups"]["all"]
+    metrics = {"wdl0.5": g["wdl_mse"]["0.5"], "wdl0.2": g["wdl_mse"]["0.2"], "score_mse": g["score_mse"],
+               "result_xent": g["result_xent"], "mae_cp": g["mae_cp"], "corr": g["corr"], "n": g["n"]}
+    data = os.path.basename(report["data"])
+    value = (f"wdl0.5×1000 {metrics['wdl0.5'] * 1000:.2f} · wdl0.2×1000 {metrics['wdl0.2'] * 1000:.2f} · "
+             f"score_mse×1000 {metrics['score_mse'] * 1000:.2f} · xent {metrics['result_xent']:.4f} · "
+             f"MAE {metrics['mae_cp']:.1f} cp · corr {metrics['corr']:.4f} · n {metrics['n']} "
+             f"({data}, rip-netcheck {report.get('engine', '?')})")
+    return {"kind": M1_KIND, "value": value, "date": when or datetime.date.today().isoformat(), "data": data,
+            "metrics": metrics}
+
+
+def add_m1_result(manifest, result):
+    """Store `result`, replacing an earlier `m1` result on the same test set."""
+    kept = [r for r in manifest.get("results", [])
+            if not (r.get("kind") == M1_KIND and r.get("data") == result["data"])]
+    manifest["results"] = kept + [result]
+
+
+def m1_rank_value(net):
+    """The column value (loss on the standard sample), or None."""
+    for r in reversed(net.get("results", [])):
+        if r.get("kind") == M1_KIND and r.get("data") == M1_SAMPLE:
+            return r["metrics"][M1_RANK_METRIC]
+    return None
+
+
 # --- match results --------------------------------------------------------------------------
 
 NUM = r"([+-]?\d+(?:\.\d+)?)"
@@ -418,7 +457,8 @@ def net_rows(objs, ref):
         t = o.get("training", {})
         rows.append({"name": o["name"], "date": net_date(o), "match": reference_match(o, ref),
                      "set": o.get("set_name", ""), "wdl": t.get("wdl"), "sb": checkpoint_superbatch(o),
-                     "hidden": t.get("hidden"), "summary": o.get("summary", ""), "net": o})
+                     "hidden": t.get("hidden"), "m1": m1_rank_value(o), "summary": o.get("summary", ""),
+                     "net": o})
     measured = sorted((r for r in rows if r["match"]), key=lambda r: -r["match"]["elo"])
     unmeasured = sorted((r for r in rows if not r["match"]), key=lambda r: r["date"], reverse=True)
     return measured + unmeasured
@@ -426,12 +466,14 @@ def net_rows(objs, ref):
 
 def render_nets(rows, ref, everything=False):
     """Plain-text table for the terminal; further results indented below each row."""
-    head = ["net", "date", f"Elo vs {ref} [95 %]", "games", "tc", "set", "WDL", "SB", "hidden", "summary"]
+    head = ["net", "date", f"Elo vs {ref} [95 %]", "games", "tc", "set", "WDL", "SB", "hidden",
+            f"M1 {M1_RANK_METRIC}", "summary"]
     table = []
     for r in rows:
         m = r["match"]
         table.append([r["name"], r["date"], fmt_elo(m), str(m["games"]) if m else "–", (m or {}).get("tc") or "–",
-                      r["set"], str(r["wdl"]), str(r["sb"]), str(r["hidden"]), r["summary"] or "–"])
+                      r["set"], str(r["wdl"]), str(r["sb"]), str(r["hidden"]),
+                      f"{r['m1'] * 1000:.2f}" if r["m1"] is not None else "–", r["summary"] or "–"])
     widths = [max(len(x) for x in col) for col in zip(head, *table)]
 
     def line(cells):
@@ -537,6 +579,10 @@ def main(argv=None):
     c.add_argument("checkpoint")
     c.add_argument("summary")
 
+    o = sub.add_parser("offline", help="store the results of `rip-netcheck eval --json` in the net manifests")
+    o.add_argument("report", nargs="+")
+    o.add_argument("--date")
+
     g = sub.add_parser("register")
     g.add_argument("mm")
     g.add_argument("--out")
@@ -592,6 +638,20 @@ def main(argv=None):
         m["summary"] = a.summary
         write_json(path, m)
         print(f"{m['name']}: {a.summary}")
+    elif a.cmd == "offline":
+        for path in a.report:
+            report = read_json(path)
+            for net in report["nets"]:
+                ck = os.path.dirname(net["path"])
+                manifest_path = os.path.join(ck, "MANIFEST.json")
+                if not os.path.exists(manifest_path):
+                    print(f"{net['name']}: no MANIFEST.json, skipped")
+                    continue
+                m = read_json(manifest_path)
+                result = m1_result(report, net, a.date)
+                add_m1_result(m, result)
+                write_json(manifest_path, m)
+                print(f"{m['name']}: {result['value']}")
     elif a.cmd == "register":
         out = a.out or os.path.join(a.mm, "nnue_register.md")
         with open(out, "w") as f:

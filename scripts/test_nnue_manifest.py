@@ -344,6 +344,69 @@ class NetOverview(unittest.TestCase):
             self.assertEqual(nm.read_json(os.path.join(ck, "MANIFEST.json"))["summary"], "Erstes Netz")
 
 
+class OfflineResults(unittest.TestCase):
+    """`offline` reads a `rip-netcheck eval --json` report into the manifests of the networks it scored."""
+
+    @staticmethod
+    def report(data, nets):
+        groups = lambda mse: {"all": {"n": 2000000, "mae_cp": 133.4, "score_mse": mse, "result_xent": 0.5104,
+                                      "wdl_mse": {"0.0": mse, "0.2": mse * 1.8, "0.5": mse * 5.9},
+                                      "corr": 0.9628}}
+        return {"tool": "rip-netcheck", "engine": "0.61.0", "hidden": 512, "data": data, "limit": None,
+                "skipped_lines": 0,
+                "nets": [{"name": os.path.basename(ck), "path": os.path.join(ck, "quantised.bin"),
+                          "fnv": "f9b654b8", "groups": groups(mse)} for ck, mse in nets]}
+
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory()
+        self.ck = os.path.join(self.root.name, "a-10")
+        self.bare = os.path.join(self.root.name, "pad")
+        os.makedirs(self.ck)
+        os.makedirs(self.bare)
+        nm.write_json(os.path.join(self.ck, "MANIFEST.json"), {"kind": "net", "name": "a-10", "results": []})
+        self.json = os.path.join(self.root.name, "eval.json")
+
+    def tearDown(self):
+        self.root.cleanup()
+
+    def run_offline(self, data, nets):
+        nm.write_json(self.json, self.report(data, nets))
+        return nm.main(["offline", self.json, "--date", "2026-12-02"])
+
+    def results(self):
+        return nm.read_json(os.path.join(self.ck, "MANIFEST.json"))["results"]
+
+    def test_the_overall_metrics_become_an_m1_result_with_the_test_set_named(self):
+        self.run_offline("/x/holdout/m1_test_2m.txt", [(self.ck, 0.0053)])
+        (r,) = self.results()
+        self.assertEqual((r["kind"], r["date"], r["data"]), ("m1", "2026-12-02", "m1_test_2m.txt"))
+        self.assertAlmostEqual(r["metrics"]["wdl0.5"], 0.0053 * 5.9)
+        for part in ("wdl0.5×1000 31.27", "score_mse×1000 5.30", "MAE 133.4 cp", "n 2000000", "m1_test_2m.txt"):
+            self.assertIn(part, r["value"])
+
+    def test_a_rerun_on_the_same_test_set_replaces_the_result_and_another_set_adds_one(self):
+        self.run_offline("/x/m1_test_2m.txt", [(self.ck, 0.0060)])
+        self.run_offline("/x/m1_test_2m.txt", [(self.ck, 0.0053)])
+        self.run_offline("/x/m1_test.txt", [(self.ck, 0.0054)])
+        self.assertEqual([(r["data"], round(r["metrics"]["score_mse"], 4)) for r in self.results()],
+                         [("m1_test_2m.txt", 0.0053), ("m1_test.txt", 0.0054)])
+
+    def test_a_network_without_a_manifest_is_skipped(self):
+        self.assertEqual(self.run_offline("/x/m1_test_2m.txt", [(self.ck, 0.0053), (self.bare, 0.0053)]), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.bare, "MANIFEST.json")))
+        self.assertEqual(len(self.results()), 1)
+
+    def test_the_overview_shows_the_wdl05_loss_on_the_sample(self):
+        self.run_offline("/x/m1_test.txt", [(self.ck, 0.0099)])
+        self.run_offline("/x/m1_test_2m.txt", [(self.ck, 0.0053)])
+        net = nm.read_json(os.path.join(self.ck, "MANIFEST.json"))
+        net["training"] = {}
+        text = nm.render_nets(nm.net_rows([net], "v0.52.0-NNUE"), "v0.52.0-NNUE")
+        self.assertIn("M1 wdl0.5", text)
+        self.assertIn("31.27", text)
+        self.assertNotIn("m1:", text)  # the full line only with --all
+
+
 class JsonRoundTrip(unittest.TestCase):
     def test_write_and_read(self):
         with tempfile.TemporaryDirectory() as root:

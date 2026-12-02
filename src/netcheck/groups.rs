@@ -12,7 +12,7 @@ use crate::nnue_service::{NNUE_OUTPUT_BUCKETS, NNUEService};
 pub const DRAWN_BIG_SCORE_CP: i32 = 300;
 
 /// Every group, in report order. Index into this list is the group's id.
-pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 7] = [
+pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = [
     "all",
     "bucket0",
     "bucket1",
@@ -29,7 +29,6 @@ pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 7] = [
     "rook_ending",
     "rook_ending_rook_pawn",
     "pawn_ending",
-    "queen_against_no_queen",
     "rook_against_minor",
     "drawn_big_score",
 ];
@@ -43,9 +42,8 @@ const OPPOSITE_BISHOPS: usize = QUEENS_NONE + 3;
 const ROOK_ENDING: usize = OPPOSITE_BISHOPS + 1;
 const ROOK_ENDING_ROOK_PAWN: usize = OPPOSITE_BISHOPS + 2;
 const PAWN_ENDING: usize = OPPOSITE_BISHOPS + 3;
-const QUEEN_AGAINST_NO_QUEEN: usize = OPPOSITE_BISHOPS + 4;
-const ROOK_AGAINST_MINOR: usize = OPPOSITE_BISHOPS + 5;
-const DRAWN_BIG_SCORE: usize = OPPOSITE_BISHOPS + 6;
+const ROOK_AGAINST_MINOR: usize = OPPOSITE_BISHOPS + 4;
+const DRAWN_BIG_SCORE: usize = OPPOSITE_BISHOPS + 5;
 
 pub const GROUP_COUNT: usize = GROUP_NAMES.len();
 
@@ -89,9 +87,6 @@ pub fn groups_of(board: &Board, score: i32, result: f64) -> Vec<usize> {
     }
     if no_queens_or_minors && wr + br == 0 {
         groups.push(PAWN_ENDING);
-    }
-    if (wq > 0) != (bq > 0) {
-        groups.push(QUEEN_AGAINST_NO_QUEEN);
     }
     if wq + bq == 0
         && ((wr == br + 1 && bminor > wminor) || (br == wr + 1 && wminor > bminor))
@@ -145,11 +140,13 @@ mod tests {
     }
 
     #[test]
-    fn queen_classes_and_queen_against_none() {
-        let one = names("r3k3/8/8/8/8/8/8/3QK3 b - - 0 1", 0, 0.5);
-        assert!(one.contains(&"queens_one_side") && one.contains(&"queen_against_no_queen"));
-        let both = names("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1", 0, 0.5);
-        assert!(both.contains(&"queens_both") && !both.contains(&"queen_against_no_queen"));
+    fn queen_against_no_queen_is_the_queens_one_side_class_and_counted_once() {
+        assert_eq!(names("r3k3/8/8/8/8/8/8/3QK3 b - - 0 1", 0, 0.5), ["all", "bucket0", "queens_one_side"]);
+        assert_eq!(names("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1", 0, 0.5), ["all", "bucket0", "queens_both"]);
+        let mut unique = GROUP_NAMES.to_vec();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), GROUP_COUNT);
     }
 
     #[test]

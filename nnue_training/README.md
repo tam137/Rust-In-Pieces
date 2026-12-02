@@ -419,10 +419,10 @@ With `p` the network's and `s` the search's win probability (sigmoid, scale 400)
 | `wdl0.0`, `wdl0.2`, `wdl0.5` | the trainer's loss at that WDL share, x 1000 |
 | `corr` | Pearson correlation of `p` and `s` |
 
-`--groups` repeats the table per output bucket, per queen class (none / one side / both) and for
-the material configurations of 9.4: opposite-coloured bishops, rook endings (with a rook pawn),
-pawn endings, queen against no queen, rook against minor pieces, and a score of 300 cp or more in
-a drawn game. `--json` writes every group of every network.
+`--groups` repeats the table per output bucket, per queen class (none / one side, that is a queen
+against no queen / both) and for the material configurations of 9.4: opposite-coloured bishops,
+rook endings (with a rook pawn), pawn endings, rook against minor pieces, and a score of 300 cp or
+more in a drawn game. `--json` writes every group of every network.
 
 **Cleaning the test set.** A test position that also occurs in a training set flatters that
 network, so the test set is cleaned first:
@@ -439,7 +439,31 @@ is dropped, and a repeated position keeps only its first line. `--json` records 
 set and how often the test positions repeat, a first measure of the duplicate rate (M2). A set
 that is the exact concatenation of others (same bytes) need not be read twice.
 
-**Caveats.** The search scores come from the
-network that generated the test set, which favours networks close to it; the result-based columns
-are free of that. **Not yet validated:** until a column is shown to rank the networks measured in
-games in the order of their Elo, its numbers are a hint and never replace a match.
+**Validation (2026-12-02).** 28 networks on a 2 million position sample of a cleaned held-out
+set (25.6 million positions), compared with the 69 network pairs whose Elo difference the register
+measures significantly at the same width (5 direct duels, 64 pairs from separate matches against
+one reference engine):
+
+| Column | Pairs ranked correctly | Direct duels | Rank correlation with Elo |
+| :--- | ---: | ---: | ---: |
+| `wdl0.5` | 100 % | 5 / 5 | 0.995 |
+| `wdl0.2` | 99 % | 5 / 5 | 0.984 |
+| `score_mse1000` | 97 % | 5 / 5 | 0.951 |
+| `mae_cp` | 96 % | 3 / 5 | 0.989 |
+| `result_xent` | 90 % | 4 / 5 | 0.868 |
+
+`wdl0.5` is therefore the ranking column: a candidate clearly behind on it need not go into an
+SPRT. The score-only loss penalises networks trained with a high WDL share, `mae_cp` swaps the two
+closest duels. Differences of 3-6 Elo are below the resolution of every column, so the
+column filters candidates and never replaces a match. The full set gives the same rates and
+group values within 0.1, so the sample is enough except for very small groups.
+
+**Caveats.** The search scores come from the network that generated the test set, which favours
+networks close to it; the result-based columns are free of that. In the validation the labelling
+network appears in one duel only, and leaving it out changes no rate.
+
+**Recording the results.** `scripts/nnue_manifest.py offline <report.json> [...]` stores the
+overall row of every network of a `--json` report as an `m1` result in that network's manifest
+(a rerun on the same test set replaces it; networks without a manifest are skipped), and
+`nnue_manifest.py nets` shows `wdl0.5` x 1000 on the standard sample `m1_test_2m.txt` as column
+`M1 wdl0.5` (lower is better).
