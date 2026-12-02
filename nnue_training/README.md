@@ -424,8 +424,22 @@ the material configurations of 9.4: opposite-coloured bishops, rook endings (wit
 pawn endings, queen against no queen, rook against minor pieces, and a score of 300 cp or more in
 a drawn game. `--json` writes every group of every network.
 
-**Caveats.** A test position that also occurs in a training set flatters that network, so the test
-set must be cleaned of training positions first (M1, still open). The search scores come from the
+**Cleaning the test set.** A test position that also occurs in a training set flatters that
+network, so the test set is cleaned first:
+
+```bash
+rip-netcheck dedup --test <batch>/part_1.txt [--test ...] --train <set>.data [--train ...] \
+    --out <clean test set> [--json <counts>]
+```
+
+A position is identified as in the training records: the board from the side to move's point of
+view, without side to move, castling or en passant rights (a 64-bit hash of occupancy and piece
+codes, checked against `bulletformat` in the tests). Every test line whose position some set holds
+is dropped, and a repeated position keeps only its first line. `--json` records the counts per
+set and how often the test positions repeat, a first measure of the duplicate rate (M2). A set
+that is the exact concatenation of others (same bytes) need not be read twice.
+
+**Caveats.** The search scores come from the
 network that generated the test set, which favours networks close to it; the result-based columns
 are free of that. **Not yet validated:** until a column is shown to rank the networks measured in
 games in the order of their Elo, its numbers are a hint and never replace a match.

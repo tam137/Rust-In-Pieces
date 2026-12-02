@@ -29,3 +29,7 @@ nnue-prof = []
 # Embeds `eval_models/quantised256.bin` (name in `quantised256.name`, both untracked); for comparison
 # builds only. Off by default: the release binary has 512 neurons and `eval_models/quantised.bin`.
 hidden256 = []
+
+[dev-dependencies]
+# Parity test of `rip-netcheck dedup` against the record format of the trainer (Matt-Magie step 114).
+bulletformat = "=1.8.0"

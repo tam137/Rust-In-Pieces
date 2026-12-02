@@ -10,6 +10,7 @@
 //! - `groups`: the material configurations a position is counted under;
 //! - `metrics`: the losses, summed per group and merged across threads.
 
+pub mod dedup;
 pub mod groups;
 pub mod metrics;
 pub mod record;
