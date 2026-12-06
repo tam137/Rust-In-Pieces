@@ -139,7 +139,7 @@ reduction as a tuning group (20.3), the history curves (23.4), the Transposition
 (25), Continuation History (24), ProbCut (26).
 
 Branch-specific work that is *not* on `master`'s list lives in `task/search_task.md` and
-`task/eval_task.md`. The order in which the network architecture grows is section 9.
+`task/eval_task.md`. The order in which the network architecture grows is section 9. Multithreaded search (Lazy SMP and what may follow it) is section 11.
 
 Two proposals that used to have sections are dead and are not to be reopened. Damping the check
 exemption, measured 2026-08-28: worth 4.5% of the tree and nothing in games. The staged
@@ -804,3 +804,22 @@ its own best move. Plan and full measurement: Matt-Magie step 133.
   threads.
 - Data generation, `test`, the start benchmark and `go perft` stay single-threaded.
 
+### 11.1 What may follow (roadmap of 2026-12-06, renumbered)
+
+Lazy SMP as planned then (steps 11.1-11.2 of that roadmap) is what v0.64.0-NNUE ships, except the
+best-move vote over the threads' completed depths: the main thread still plays its own move. Open:
+
+| Step | Change | Precondition | Expected | Cost |
+| :--- | :--- | :--- | :--- | :--- |
+| **11.2** | Best move by vote over the threads' completed depths and scores | none | a few Elo at 4 threads, unmeasured | small |
+| **11.3** | **ABDADA** on top of 11.2: a "being searched" mark in the table entry; a thread defers a move another thread is searching and comes back to it at the end of the move list | Lazy SMP (done) | other engines report a small gain over plain Lazy SMP, some none | one bit or counter per entry, deferred-move list |
+| **11.4** | **Thread diversity:** helper threads search with slightly shifted parameters (LMR divisor, pruning margins, ordering noise), so they explore other trees and feed the table more varied entries | Lazy SMP (done) | speculative, a few Elo in some engines; our parameters are already tunable, which makes it cheap to try | per-thread parameter sets |
+| **11.5** | **Multi-ponder** for the bot: while pondering, helper threads search the 2-3 most likely replies instead of only the predicted one | bot on more than one thread (done) | speculative; helps against opponents who often play the unexpected move (humans), invisible in engine matches - only judged on the bot | ponder logic |
+
+**Not planned.** Young Brothers Wait / PVS splitting / DTS: the split-point algorithms of the
+pre-2015 engines, far more complex (split stacks, helpful master) and no better than Lazy SMP under
+modern pruning. Root splitting: trivial but scales poorly. Batched or GPU evaluation: alpha-beta
+cannot batch its nodes. A helper thread mixing another evaluation (HCE or a second net) into the
+shared table: score scales would not match. A background thread cleaning aged table entries: there
+is nothing to clean (section on the table rework). Recorded so they are not proposed again without
+a reason.
