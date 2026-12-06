@@ -210,14 +210,15 @@ def fmt(v, digits=1):
 # Tournaments
 # ------------------------------------------------------------------------------------------------
 
-def write_trn(mm, name, stage, engines, tc, rounds, mode, workers, hash_mb, comment):
+def write_trn(mm, name, stage, engines, tc, rounds, mode, workers, hash_mb, comment, options=""):
     base_ms, inc_ms = (int(x) for x in tc.split("+"))
     p = path(mm, name, f"_{stage}.trn")
     with open(p, "w") as f:
         f.write(f"# gate.py {name}, stage {stage}: {comment}\n")
         f.write(f"engines = {', '.join(engines)}\ntime_control = {base_ms}\nincrement = {inc_ms}\n"
                 f"openings = openings_wide.txt\nrounds = {rounds}\npgn = {name}_{stage}.pgn\n"
-                f"mode = {mode}\nengine_options = Hash={hash_mb}, Threads=1, OwnBook=false\n"
+                f"mode = {mode}\nengine_options = Hash={hash_mb}, Threads=1, OwnBook=false"
+                f"{', ' + options if options else ''}\n"
                 f"concurrency = {workers}\n")
     return os.path.basename(p)
 
@@ -303,7 +304,8 @@ def stage_census(mm, name, r):
 def stage_gauntlet(mm, name, r):
     opponents = [r["base"]] + r.get("opponents", [])
     trn = write_trn(mm, name, "gauntlet", [r["cand"]] + opponents, r["tc_gauntlet"], 50, "gauntlet",
-                    r["workers"], r["hash"], ">= 45% against every opponent, 100 games each")
+                    r["workers"], r["hash"], ">= 45% against every opponent, 100 games each",
+                    r.get("options", ""))
     run_tournament(mm, name, "gauntlet", trn)
     pgn = path(mm, name, "_gauntlet.pgn")
     cand = r["cand_id"]
@@ -321,7 +323,8 @@ def stage_gauntlet(mm, name, r):
 
 def stage_sprt(mm, name, r0):
     trn = write_trn(mm, name, "sprt", [r0["cand"], r0["base"]], r0["tc_sprt"], MAX_GAMES // 2,
-                    "round_robin", r0["workers"], r0["hash"], "SPRT, rules in the .gate.json")
+                    "round_robin", r0["workers"], r0["hash"], "SPRT, rules in the .gate.json",
+                    r0.get("options", ""))
     pgn = path(mm, name, "_sprt.pgn")
     result = {}
 
@@ -347,7 +350,8 @@ def stage_sprt(mm, name, r0):
 
 def stage_ltc(mm, name, r):
     trn = write_trn(mm, name, "ltc", [r["cand"], r["base"]], r["tc_ltc"], max(1, r["ltc_games"] // 2),
-                    "round_robin", r["workers"], r["hash"], "control at a longer time control")
+                    "round_robin", r["workers"], r["hash"], "control at a longer time control",
+                    r.get("options", ""))
     run_tournament(mm, name, "ltc", trn)
     ev = evaluate([path(mm, name, "_ltc.pgn")], r["cand_id"], r["base_id"], 0, 5, None)
     blocked = ev["hi"] is not None and ev["hi"] < 0
@@ -426,7 +430,7 @@ def cmd_start(mm, a):
              "cand_id": ids[a.cand], "base_id": ids[a.base], "stages": stages,
              "elo0": a.elo0, "elo1": a.elo1, "guard": a.guard, "min": a.min, "max": a.max,
              "tc_sprt": a.tc, "tc_gauntlet": a.tc_gauntlet, "tc_ltc": a.ltc, "ltc_games": a.ltc_games,
-             "workers": a.workers, "hash": a.hash, "created": stamp()}
+             "workers": a.workers, "hash": a.hash, "options": a.options, "created": stamp()}
     write_json(path(mm, a.name, ".gate.json"), rules)
     save_state(mm, a.name, {"phase": "pending", "done": {}})
     note(mm, a.name, f"start: {ids[a.cand]} against {ids[a.base]}, stages "
@@ -574,6 +578,9 @@ def main(argv=None):
     s.add_argument("--ltc-games", type=int, default=1000)
     s.add_argument("--workers", type=int, default=12)
     s.add_argument("--hash", type=int, default=64)
+    s.add_argument("--options", default="",
+                   help="extra UCI options for every engine, 'Name=value, Name=value'; an engine that "
+                        "does not know one ignores it (e.g. SyzygyPath against a build without tables)")
     for st in STAGES:
         s.add_argument(f"--no-{st}", action="store_true")
     s.add_argument("--foreground", action="store_true", help="run here instead of in tmux")

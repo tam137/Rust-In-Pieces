@@ -123,6 +123,18 @@ class Evaluate(unittest.TestCase):
                                      ev["code_guard"], ev["elo"]), ("[0, 5] H1", True))
 
 
+class TrnFile(unittest.TestCase):
+    def test_extra_options_follow_the_fixed_ones_and_default_to_none(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as mm:
+            plain = open(os.path.join(mm, gate.write_trn(mm, "t", "sprt", ["a", "b"], "1000+150", 10,
+                                                         "round_robin", 2, 64, "c"))).read()
+            self.assertIn("engine_options = Hash=64, Threads=1, OwnBook=false\n", plain)
+            extra = open(os.path.join(mm, gate.write_trn(mm, "u", "sprt", ["a", "b"], "1000+150", 10,
+                                                         "round_robin", 2, 64, "c", "SyzygyPath=/tb"))).read()
+            self.assertIn("engine_options = Hash=64, Threads=1, OwnBook=false, SyzygyPath=/tb\n", extra)
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
