@@ -9,7 +9,8 @@
 //!   they are not recorded, and the game is dropped if the first searched position after them
 //!   is already decided (|score| above the opening limit);
 //! - continues with a soft node limit per move: iterative deepening stops after the iteration in
-//!   which the limit is reached, never inside one;
+//!   which the limit is reached; a hard limit (a multiple of it by default) stops an exploding
+//!   iteration inside, and the move of the last finished iteration is played;
 //! - ends by mate, stalemate, threefold repetition, the fifty-move rule, insufficient material or
 //!   the move limit, or is adjudicated: a win when |score| stays at or above the win threshold for
 //!   several plies, a draw when |score| stays within the draw band for several plies late enough;
@@ -39,6 +40,9 @@ pub struct GameSettings {
     /// times as many (5.6 measured), so the old 5000 match about 1000 now - the default since the
     /// r6 run (Matt-Magie step 108).
     pub nodes: u64,
+    /// Hard node limit per move: the running iteration stops when the move has visited this many
+    /// positions, and the last finished iteration decides. 0 = `HARD_NODES_FACTOR` x `nodes`.
+    pub hard_nodes: u64,
     pub random_plies_min: u32,
     pub random_plies_max: u32,
     /// Probability in percent that an opening ply is random.
@@ -71,6 +75,7 @@ impl Default for GameSettings {
         Self {
             seed: 1,
             nodes: 1_000,
+            hard_nodes: 0,
             random_plies_min: 8,
             random_plies_max: 12,
             random_prob: 50,
@@ -88,6 +93,20 @@ impl Default for GameSettings {
             book_plies_max: 16,
             book_random_min: 2,
             book_random_max: 4,
+        }
+    }
+}
+
+/// The automatic hard node limit, in multiples of the soft one (Matt-Magie step 118).
+pub const HARD_NODES_FACTOR: u64 = 32;
+
+impl GameSettings {
+    /// The hard node limit per move in visited positions.
+    pub fn hard_limit(&self) -> u64 {
+        if self.hard_nodes == 0 {
+            self.nodes.saturating_mul(HARD_NODES_FACTOR)
+        } else {
+            self.hard_nodes
         }
     }
 }
@@ -258,6 +277,8 @@ pub struct Counters {
     pub skipped: u64,
     /// Book plies played in all games (dropped ones included).
     pub book_plies: u64,
+    /// Searches stopped by the hard node limit.
+    pub hard_stops: u64,
     pub plies: u64,
     pub white_wins: u64,
     pub draws: u64,
@@ -274,6 +295,8 @@ pub struct GameRecord {
     pub outcome: Option<Outcome>,
     /// Book moves that opened the game (empty without `--book`).
     pub opening: Vec<String>,
+    /// Searches of this game stopped by the hard node limit.
+    pub hard_stops: u32,
 }
 
 impl Counters {
@@ -283,6 +306,7 @@ impl Counters {
         self.filtered += game.filtered as u64;
         self.skipped += game.skipped as u64;
         self.book_plies += game.opening.len() as u64;
+        self.hard_stops += game.hard_stops as u64;
         let Some(lines) = &game.lines else {
             self.dropped += 1;
             return;
@@ -308,6 +332,8 @@ pub struct Generator {
     /// Draws only the `--sample` decisions, so the games do not depend on the sample rate.
     sample_rng: StdRng,
     book: Option<crate::polyglot::PolyglotBook>,
+    /// Searches stopped by the hard node limit since the start of the game.
+    hard_stops: std::cell::Cell<u32>,
     /// Keeps the engine's log channel open; the search only logs on failures.
     _log: std::sync::mpsc::Receiver<String>,
 }
@@ -346,6 +372,7 @@ impl Generator {
             rng,
             sample_rng,
             book,
+            hard_stops: std::cell::Cell::new(0),
             _log: log,
         }
     }
@@ -392,8 +419,8 @@ impl Generator {
         (moves, self.service.move_gen.is_in_check(board))
     }
 
-    /// Searches the position with the soft node limit; returns the best move and its score from
-    /// White's point of view.
+    /// Searches the position with the soft and the hard node limit; returns the best move and its
+    /// score from White's point of view.
     pub fn search(&self, board: &mut Board) -> (Turn, i16) {
         /// Depth cap of the iterative deepening; the node limit ends the search long before.
         const MAX_DEPTH: i32 = 64;
@@ -409,11 +436,22 @@ impl Generator {
             self.state.search_tables.lock().unwrap().age();
         }
 
+        // A hard stop of the previous search leaves the flag set.
+        self.state
+            .stop_flag
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let hard = self.cfg.hard_limit();
         let mut best: Option<(Turn, i16)> = None;
         let mut prev_score = None;
         let mut nodes = 0u64;
         for depth in 2..=MAX_DEPTH {
-            let mut stats = Stats::default();
+            // The first iteration always finishes, so there is a move to fall back on.
+            let node_limit =
+                best.map(|_| hard.saturating_sub(nodes).max(1).min(usize::MAX as u64) as usize);
+            let mut stats = Stats {
+                node_limit,
+                ..Stats::default()
+            };
             let white = board.white_to_move;
             let result = self.service.search.get_moves(
                 board,
@@ -434,6 +472,13 @@ impl Generator {
                 best = Some((turn, result.get_eval()));
             }
             nodes += stats.calculated_nodes as u64;
+            if !result.completed {
+                self.hard_stops.set(self.hard_stops.get() + 1);
+                self.state
+                    .stop_flag
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
             if nodes >= self.cfg.nodes {
                 break;
             }
@@ -476,6 +521,7 @@ impl Generator {
     /// Plays one game from the start position.
     pub fn play_game(&mut self) -> GameRecord {
         self.new_game();
+        self.hard_stops.set(0);
         let mut board = self.service.fen.set_init_board();
         // Without a book the opening ends after a random number of random-phase plies (drawn
         // first, exactly as before the book existed); with a book it ends a few random-phase
@@ -545,6 +591,7 @@ impl Generator {
                         skipped,
                         outcome: None,
                         opening,
+                        hard_stops: self.hard_stops.get(),
                     };
                 }
                 if !is_recordable(in_check, &turn, score) {
@@ -583,6 +630,7 @@ impl Generator {
             skipped,
             outcome: Some(outcome),
             opening,
+            hard_stops: self.hard_stops.get(),
         }
     }
 }
@@ -774,6 +822,72 @@ mod tests {
             assert_eq!(score > 300, white_ahead, "{fen}: {score}");
             assert_eq!(score < -300, !white_ahead, "{fen}: {score}");
         }
+    }
+
+    /// Matt-Magie step 118: the soft limit is only checked between iterations, so a single
+    /// exploding iteration could hang a thread for half an hour (step 115). The hard limit stops
+    /// it inside the iteration; the move of the last finished iteration is played.
+    #[test]
+    fn a_hard_limit_ends_an_iteration_and_keeps_the_last_finished_move() {
+        let generator = Generator::new(GameSettings {
+            nodes: 1_000_000_000,
+            hard_nodes: 3_000,
+            ..small(1)
+        });
+        let fen = "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 8";
+        let mut board = FenService.set_fen(fen);
+        let (moves, _) = generator.legal_moves(&mut board);
+        let (turn, _) = generator.search(&mut board);
+        assert!(
+            moves.moves[..moves.len].contains(&turn),
+            "{turn:?} is not legal"
+        );
+        assert_eq!(generator.hard_stops.get(), 1);
+        // The stop of the last search does not leak into the next one.
+        let (turn, _) = generator.search(&mut board);
+        assert!(moves.moves[..moves.len].contains(&turn));
+        assert_eq!(generator.hard_stops.get(), 2);
+        assert!(
+            !generator
+                .state
+                .stop_flag
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    /// A hard limit that is never reached changes nothing: the same games as without one.
+    #[test]
+    fn an_unreached_hard_limit_leaves_the_games_unchanged() {
+        let play_with = |hard_nodes| {
+            let mut generator = Generator::new(GameSettings {
+                hard_nodes,
+                ..small(5)
+            });
+            let game = generator.play_game();
+            (game.lines, game.hard_stops)
+        };
+        let (reference, _) = play_with(u64::MAX);
+        let (lines, hard_stops) = play_with(0);
+        assert_eq!(hard_stops, 0);
+        assert_eq!(lines, reference);
+    }
+
+    #[test]
+    fn the_automatic_hard_limit_is_a_multiple_of_the_soft_one() {
+        let g = GameSettings {
+            nodes: 1000,
+            ..GameSettings::default()
+        };
+        assert_eq!(g.hard_nodes, 0);
+        assert_eq!(g.hard_limit(), 1000 * HARD_NODES_FACTOR);
+        assert_eq!(
+            GameSettings {
+                hard_nodes: 7777,
+                ..g
+            }
+            .hard_limit(),
+            7777
+        );
     }
 
     fn play(seed: u64, games: usize) -> Vec<String> {

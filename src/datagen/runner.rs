@@ -287,6 +287,7 @@ pub fn sum(counters: &[Counters]) -> Counters {
         a.filtered += c.filtered;
         a.skipped += c.skipped;
         a.book_plies += c.book_plies;
+        a.hard_stops += c.hard_stops;
         a.plies += c.plies;
         a.white_wins += c.white_wins;
         a.draws += c.draws;

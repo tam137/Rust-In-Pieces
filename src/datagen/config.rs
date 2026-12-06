@@ -80,6 +80,9 @@ nice = 19
 # --- games --------------------------------------------------------------------------------------
 # Soft limit per move, in visited positions: the iteration that reaches it is the last one.
 nodes = {nodes}
+# Hard limit per move: an iteration still running at this many visited positions is stopped and
+# the last finished one decides; 0 = 32 times nodes.
+hard_nodes = {hard_nodes}
 # Opening without a book: a random number of plies in this range, each random with random_prob
 # percent and searched otherwise. Opening plies are never recorded.
 random_plies_min = {rmin}
@@ -112,6 +115,7 @@ book_random_plies_min = {brmin}
 book_random_plies_max = {brmax}
 ",
         nodes = g.nodes,
+        hard_nodes = g.hard_nodes,
         rmin = g.random_plies_min,
         rmax = g.random_plies_max,
         rprob = g.random_prob,
@@ -321,6 +325,7 @@ fn apply(cfg: &mut RunConfig, key: &str, value: Value, base: &Path) -> Result<()
         "log_interval" => cfg.log_interval = int(value)?,
         "nice" => cfg.nice = int(value)?,
         "nodes" => g.nodes = int(value)?,
+        "hard_nodes" => g.hard_nodes = int(value)?,
         "random_plies_min" => g.random_plies_min = int(value)?,
         "random_plies_max" => g.random_plies_max = int(value)?,
         "random_prob" => g.random_prob = int(value)?,
@@ -371,6 +376,12 @@ fn validate(cfg: &RunConfig) -> Result<(), String> {
     }
     if g.nodes == 0 || g.hash_entries == 0 || g.win_plies == 0 || g.draw_plies == 0 {
         return Err("nodes, hash_entries, win_plies and draw_plies must be at least 1".to_string());
+    }
+    if g.hard_nodes != 0 && g.hard_nodes < g.nodes {
+        return Err(format!(
+            "hard_nodes must be 0 (automatic) or at least nodes ({}), got {}",
+            g.nodes, g.hard_nodes
+        ));
     }
     if !(g.sample > 0.0 && g.sample <= 1.0) {
         return Err(format!("sample must lie in (0, 1], got {}", g.sample));
@@ -506,6 +517,19 @@ mod tests {
     }
 
     #[test]
+    fn the_hard_limit_is_read_and_automatic_by_default() {
+        assert_eq!(parse_here("").unwrap().settings.hard_nodes, 0);
+        assert_eq!(
+            parse_here("hard_nodes = 50000")
+                .unwrap()
+                .settings
+                .hard_nodes,
+            50_000
+        );
+        assert!(template(4).contains("\nhard_nodes = 0\n"));
+    }
+
+    #[test]
     fn an_empty_book_keeps_the_random_opening_and_a_hash_in_a_string_is_no_comment() {
         assert_eq!(parse_here("book = \"\"").unwrap().settings.book, None);
         let cfg = parse_here(r#"data_dir = "d#1" # comment"#).unwrap();
@@ -517,6 +541,7 @@ mod tests {
     fn nonsense_is_rejected_with_the_line_number() {
         for (text, needle) in [
             ("nodes = 0", "nodes"),
+            ("nodes = 1000\nhard_nodes = 999", "hard_nodes"),
             ("threads = 0", "threads"),
             (
                 "random_plies_min = 12\nrandom_plies_max = 8",

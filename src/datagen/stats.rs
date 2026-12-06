@@ -390,6 +390,14 @@ pub fn render(s: &Summary, data_dir: &str, width: usize) -> String {
             ),
         ),
         (
+            "hard node stops",
+            format!(
+                "{} ({:.4} % of the searched positions)",
+                t.hard_stops,
+                100.0 * t.hard_stops as f64 / searched as f64
+            ),
+        ),
+        (
             "results W / D / L",
             format!(
                 "{} / {} / {}",

@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
+## [Unreleased]
+
+- **`rip-datagen` 1.1.0: hard node limit per move.** `nodes` stays a soft limit (iterative deepening stops
+  after the iteration that reaches it); the new key `hard_nodes` (default `0` = 32 times `nodes`) stops an
+  iteration still running at that many visited positions through the search's existing node limit
+  (`Stats::node_limit`), and the move and score of the last finished iteration are played. Counted in
+  visited positions, so a seed still reproduces a run. Before it a single exploding iteration held one
+  thread for over 38 minutes and blocked `stop`. Measured at `nodes = 1000` (12 threads, 5 minutes each):
+  the hard limit cuts 4.94 % of the searches at 4x, 1.06 % at 8x, 0.23 % at 16x and **0.059 % at the
+  default 32x**. `batch.log`, `stats` and `MANIFEST.json` count the stops (`hard_stops`), the manifest's
+  `settings.hard_nodes` holds the effective limit. Games that never reach the limit are unchanged.
+
 ## [V0.61.0-NNUE] - 2026-11-30
 
 - **Net `r6r5mix2gh512w02`**: same width (2×512), WDL 0.2 and trainer as `r5rnd1gh512w02` (v0.60.0-NNUE), trained

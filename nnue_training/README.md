@@ -330,6 +330,13 @@ $EDITOR rip-datagen.toml                     # source, data_dir, threads, games,
   reproduces a run - same settings, base seed and thread count give the same files. Thread `i`
   plays with `mix64(base + i * gamma)` (SplitMix64), so runs with nearby base seeds share no thread
   seed; the old `base + i` gave two batches started at 1000 and 1005 seven identical processes.
+- **Node limits:** `nodes` is a soft limit per move - iterative deepening stops after the iteration
+  that reaches it. Since rip-datagen 1.1.0 `hard_nodes` stops an iteration that is still running at
+  that many visited positions, and the move and score of the last finished iteration are played
+  (default `0` = 32 times `nodes`). It is counted in visited positions, not time, so a seed still
+  reproduces a run. Before it a single exploding iteration could hold a thread for over half an hour
+  (and `stop` with it). `batch.log`, `stats` and `MANIFEST.json` count the stops (`hard_stops`); the
+  manifest's `settings.hard_nodes` is the effective limit.
 - **One run, one batch:** `<data_dir>/<YYYYMMDD-HHMMSS>_<base seed>/` with `part_<i>.txt` per thread
   (whole games only, `fen | score | result`, both from White's view), `batch.log` and
   `MANIFEST.json`. Ctrl+C lets every thread finish its game and ends the run with status
