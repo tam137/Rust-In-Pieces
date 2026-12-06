@@ -85,10 +85,20 @@ The `./build_and_release.sh` script automates version bumping (`Cargo.toml`), up
      Push the branch and the one release tag by name, **never `--tags`**: the local repository holds tags that
      must not reach the remote. Check with `git ls-remote --tags origin` that nothing else arrived.
 
-## 6. Updating the Lichess bots (ARM build on the bot host)
+## 6. Updating the Lichess bots
 
-The Lichess bots run on a separate ARM host, not on the measurement host. Engines are built there from a
-release tag; nothing is copied across architectures. Host, checkout and bot folders are environment
+Since 2026-12-06 the two bots run on different hosts: the **HCE bot** on a separate ARM host (6.1), the
+**NNUE bot** on the x86-64 measurement host itself (6.2).
+
+- **Trigger (both):** the owner says "Lichess-Bot aktualisieren" (update the Lichess bot), naming HCE, NNUE or
+  both, and the version if it is not the latest release. That is the explicit instruction to switch the bot.
+  Without it, a build may be placed in the engine folder but `current-engine` is not touched.
+- **Never** change a bot's configuration, its service, its start scripts or the scheduler as part of this
+  procedure - those need their own explicit instruction.
+
+### 6.1 HCE bot (ARM build on the bot host)
+
+Engines are built on the bot host from a release tag; nothing is copied across architectures. Host, checkout and bot folders are environment
 variables, never written into a committed file:
 
 | Variable | Defined in | Meaning |
@@ -101,11 +111,7 @@ variables, never written into a committed file:
 A non-interactive `ssh` does not read the shell profile, so every remote command starts with
 `source ~/costumenvs.sh` - and, where it builds, `. "$HOME/.cargo/env"`, which puts `cargo` on the path.
 
-- **Trigger:** the owner says "Lichess-Bot aktualisieren" (update the Lichess bot), naming HCE, NNUE or both,
-  and the version if it is not the latest release. That is the explicit instruction to switch the bot. Without
-  it, a build may be placed in the engine folder but `current-engine` is not touched.
-- **Sequence** (HCE shown; NNUE uses the tag `vX.Y.Z-NNUE`, the file name `suprah-X.Y.Z-nnue` and
-  `$RIP_BOT_ENGINES_NNUE`):
+- **Sequence:**
   ```bash
   source ~/costumenvs.sh
   ssh "$EOD_SERVER" 'source ~/costumenvs.sh && . "$HOME/.cargo/env" && cd "$RIP_ARM_REPO" && git fetch --tags origin \
@@ -120,8 +126,28 @@ A non-interactive `ssh` does not read the shell profile, so every remote command
   4. Switch: `ln -sfn "$RIP_BOT_ENGINES_HCE/suprah-X.Y.Z" "$(dirname "$RIP_BOT_ENGINES_HCE")/current-engine"`.
      The bot starts the engine per game, so it takes effect from the next game; no restart.
   5. Report the old and the new target of `current-engine`, so the switch can be undone with one `ln -sfn`.
-- **Never** commit or push from the bot host's checkout, and never change the bots' configuration, their
-  start scripts or the scheduler as part of this procedure - those need their own explicit instruction.
+- **Never** commit or push from the bot host's checkout.
+
+### 6.2 NNUE bot (on the measurement host)
+
+The NNUE bot runs on the measurement host as a service of its own, pinned to one reserved physical core,
+while matches, data generation and training share the others. Its folder is written `<bot-dir>` here and
+resolved once at session start (the host's own notes name it); it holds `engines/` and the symlink
+`current-engine`, which the bot starts per game.
+
+- **Build:** the release binary that `./build_and_release.sh` deployed to `<mm>/engines/suprah-X.Y.Z-nnue`
+  (x86-64-v3, the measured build). Nothing is rebuilt for the bot.
+- **Sequence:**
+  1. Copy it to `<bot-dir>/engines/suprah-X.Y.Z-nnue`; never overwrite an existing binary there.
+  2. Check the copy: `id name` reads `RIP VX.Y.Z-NNUE`, and `position startpos` / `go depth 10` returns a
+     `bestmove`.
+  3. Switch: `ln -sfn engines/suprah-X.Y.Z-nnue <bot-dir>/current-engine`. It takes effect from the next
+     game; no restart.
+  4. Report the old and the new target of `current-engine`, so the switch can be undone with one `ln -sfn`.
+- **Stopping the bot** (a reboot, a long exclusive measurement) uses its stop script, which sends exactly
+  one SIGINT so the running game is played to the end; a second SIGINT or a kill abandons the game.
+- **Endgame tables:** the bot's engine options are part of its configuration; `SyzygyPath` is set there
+  only on the owner's instruction, after a release whose engine supports the tables.
 
 ## 7. Publishing release binaries (GitHub release)
 
