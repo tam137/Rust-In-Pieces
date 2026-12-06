@@ -151,7 +151,8 @@ mod tests {
         assert_eq!(all.n, SAMPLE_FENS.len() as u64);
         assert_eq!(all.mae_cp, 0.0, "labels equal to the network's own evaluation");
         assert_eq!(out.skipped, 1);
-        let buckets: u64 = (1..=8).map(|g| out.sums[0][g].n).sum();
+        let buckets: u64 =
+            (1..=crate::nnue_service::NNUE_OUTPUT_BUCKETS).map(|g| out.sums[0][g].n).sum();
         assert_eq!(buckets, all.n);
     }
 

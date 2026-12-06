@@ -36,10 +36,17 @@ macro_rules! group_names {
 pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = group_names!(
     "bucket0", "bucket1", "bucket2", "bucket3", "bucket4", "bucket5", "bucket6", "bucket7"
 );
-#[cfg(feature = "queen-buckets")]
+#[cfg(all(feature = "queen-buckets", not(feature = "endgame-buckets")))]
 pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = group_names!(
     "bucket0", "bucket1", "bucket2", "bucket3", "bucket4", "bucket5", "bucket6", "bucket7",
     "bucket8", "bucket9", "bucket10", "bucket11"
+);
+/// `endgame-buckets` (roadmap 9.2b): `bucket12`-`bucket15` are bucket 1 with rooks only, minor
+/// pieces only, pawns only and a queen.
+#[cfg(feature = "endgame-buckets")]
+pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = group_names!(
+    "bucket0", "bucket1", "bucket2", "bucket3", "bucket4", "bucket5", "bucket6", "bucket7",
+    "bucket8", "bucket9", "bucket10", "bucket11", "bucket12", "bucket13", "bucket14", "bucket15"
 );
 
 const ALL: usize = 0;
@@ -134,8 +141,10 @@ mod tests {
 
     #[test]
     fn rook_endings_need_a_rook_each_and_nothing_else_but_pawns() {
+        // Six pieces: bucket 1, or with `endgame-buckets` its rook-ending bucket 12.
+        let bucket = if cfg!(feature = "endgame-buckets") { "bucket12" } else { "bucket1" };
         assert_eq!(names("r3k3/4p3/8/8/8/8/4P3/R3K3 w - - 0 1", 0, 0.5),
-            ["all", "bucket1", "queens_none", "rook_ending"]);
+            ["all", bucket, "queens_none", "rook_ending"]);
         assert!(names("r3k3/p7/8/8/8/8/4P3/R3K3 w - - 0 1", 0, 0.5).contains(&"rook_ending_rook_pawn"));
         assert!(names("r3k3/7p/8/8/8/8/4P3/R3K3 w - - 0 1", 0, 0.5).contains(&"rook_ending_rook_pawn"));
         assert!(!names("r3k3/4p3/8/8/8/8/4P3/R3KN2 w - - 0 1", 0, 0.5).contains(&"rook_ending"));

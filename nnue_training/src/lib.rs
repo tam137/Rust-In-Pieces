@@ -25,16 +25,39 @@ pub const INPUT_BUCKETS: usize = 10;
 
 /// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the feature `queen-buckets`
 /// (roadmap 9.2), see [`output_bucket`]. Must match `src/nnue_service.rs`.
-pub const OUTPUT_BUCKETS: usize = if cfg!(feature = "queen-buckets") { 12 } else { 8 };
+/// With `endgame-buckets` (roadmap 9.2b) 16.
+pub const OUTPUT_BUCKETS: usize = if cfg!(feature = "endgame-buckets") {
+    16
+} else if cfg!(feature = "queen-buckets") {
+    12
+} else {
+    8
+};
 
 /// The output bucket of a position with `pieces` pieces (kings and pawns included) and, with the
 /// feature `queen-buckets`, whether a queen of either side is on the board: buckets 2-5 (10-25
 /// pieces, the only ones where both halves hold at least 2 % of the training data) move to 8-11
 /// with a queen. Identical to the engine's `nnue_service::output_bucket`; both are checked against
 /// `output_bucket_fens.txt`.
-pub const fn output_bucket(pieces: u32, queens: bool) -> usize {
+///
+/// With `endgame-buckets` bucket 1 (6-9 pieces) is split by material type: rooks and minor pieces
+/// stay 1, rooks only 12, minor pieces only 13, pawns only 14, any queen 15.
+pub const fn output_bucket(pieces: u32, queens: bool, rooks: bool, minors: bool) -> usize {
     let by_count = (pieces.saturating_sub(2) / 4) as usize;
     let by_count = if by_count < 8 { by_count } else { 7 };
+    if cfg!(feature = "endgame-buckets") && by_count == 1 {
+        return if queens {
+            15
+        } else if rooks && minors {
+            1
+        } else if rooks {
+            12
+        } else if minors {
+            13
+        } else {
+            14
+        };
+    }
     if cfg!(feature = "queen-buckets") && queens && by_count >= 2 && by_count <= 5 {
         8 + by_count - 2
     } else {
@@ -43,11 +66,14 @@ pub const fn output_bucket(pieces: u32, queens: bool) -> usize {
 }
 
 /// [`output_bucket`] of a bullet `ChessBoard` record: occupancy and its 4-bit pieces in
-/// occupancy order (colour << 3 | type, type 4 = queen, for both colours).
+/// occupancy order (colour << 3 | type, type 0..5 = P N B R Q K, for both colours).
 pub fn record_bucket(occ: u64, pcs: &[u8; 16]) -> usize {
     let pieces = occ.count_ones();
-    let queens = (0..pieces as usize).any(|i| (pcs[i / 2] >> (4 * (i & 1))) & 0b111 == 4);
-    output_bucket(pieces, queens)
+    let mut types = 0u8;
+    for i in 0..pieces as usize {
+        types |= 1 << ((pcs[i / 2] >> (4 * (i & 1))) & 0b111);
+    }
+    output_bucket(pieces, types & 1 << 4 != 0, types & 1 << 3 != 0, types & 0b110 != 0)
 }
 
 /// Quantisation of the feature transformer (weights and biases).
@@ -413,13 +439,25 @@ mod tests {
 
     /// File size of a 256-neuron network: 8 buckets (every release up to v0.55.0-NNUE), or 12 with
     /// `queen-buckets`.
-    const SIZE_256: usize = if cfg!(feature = "queen-buckets") { 3_945_024 } else { 3_940_928 };
+    const SIZE_256: usize = if cfg!(feature = "endgame-buckets") {
+        3_949_120
+    } else if cfg!(feature = "queen-buckets") {
+        3_945_024
+    } else {
+        3_940_928
+    };
 
     #[test]
     fn quantised_size_of_the_current_network() {
         assert_eq!(expected_quantised_bytes(256), SIZE_256);
         // 512 neurons: the engine's `quantised.bin`, or the 12-bucket `quantised_qb.bin`.
-        let size_512 = if cfg!(feature = "queen-buckets") { 7_889_984 } else { 7_881_792 };
+        let size_512 = if cfg!(feature = "endgame-buckets") {
+            7_898_176
+        } else if cfg!(feature = "queen-buckets") {
+            7_889_984
+        } else {
+            7_881_792
+        };
         assert_eq!(expected_quantised_bytes(512), size_512);
     }
 

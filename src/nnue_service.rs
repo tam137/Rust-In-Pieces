@@ -13,7 +13,15 @@ pub const NNUE_INPUT_BUCKETS: usize = 10; // King position buckets
 /// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the Cargo feature `queen-buckets`,
 /// which moves the positions of buckets 2-5 (10-25 pieces) with a queen on the board to 8-11
 /// (roadmap 9.2; boundaries from the census of 9.1). See [`output_bucket`].
-pub const NNUE_OUTPUT_BUCKETS: usize = if cfg!(feature = "queen-buckets") { 12 } else { 8 };
+/// With `endgame-buckets` (roadmap 9.2b, which includes `queen-buckets`) 16: bucket 1 (6-9 pieces)
+/// is split by material type as well.
+pub const NNUE_OUTPUT_BUCKETS: usize = if cfg!(feature = "endgame-buckets") {
+    16
+} else if cfg!(feature = "queen-buckets") {
+    12
+} else {
+    8
+};
 /// Buckets by piece count alone; the first split one and the first of the queen buckets.
 const PIECE_COUNT_BUCKETS: usize = 8;
 const FIRST_QUEEN_SPLIT_BUCKET: usize = 2;
@@ -22,13 +30,34 @@ const LAST_QUEEN_SPLIT_BUCKET: usize = 5;
 #[cfg(all(feature = "hidden256", feature = "queen-buckets"))]
 compile_error!("the features hidden256 and queen-buckets cannot be combined");
 
-/// The output bucket of a position with `pieces` pieces (kings and pawns included) and, with the
-/// feature `queen-buckets`, whether a queen of either side is on the board. The trainer has the
-/// same function; `nnue_training/output_bucket_fens.txt` holds the buckets both must give.
+/// The bucket 1 (6-9 pieces) is split into by `endgame-buckets`, by material type.
+const ENDGAME_SPLIT_BUCKET: usize = 1;
+const ENDGAME_ROOKS: usize = 12;
+const ENDGAME_MINORS: usize = 13;
+const ENDGAME_PAWNS: usize = 14;
+const ENDGAME_QUEENS: usize = 15;
+
+/// The output bucket of a position with `pieces` pieces (kings and pawns included) and whether a
+/// queen, a rook or a minor piece of either side is on the board; only the features
+/// `queen-buckets` and `endgame-buckets` look at the material. The trainer has the same function;
+/// `nnue_training/output_bucket_fens.txt` holds the buckets both must give.
 #[inline(always)]
-pub const fn output_bucket(pieces: u32, queens: bool) -> usize {
+pub const fn output_bucket(pieces: u32, queens: bool, rooks: bool, minors: bool) -> usize {
     let by_count = (pieces.saturating_sub(2) / 4) as usize;
     let by_count = if by_count < PIECE_COUNT_BUCKETS { by_count } else { PIECE_COUNT_BUCKETS - 1 };
+    if cfg!(feature = "endgame-buckets") && by_count == ENDGAME_SPLIT_BUCKET {
+        return if queens {
+            ENDGAME_QUEENS
+        } else if rooks && minors {
+            ENDGAME_SPLIT_BUCKET
+        } else if rooks {
+            ENDGAME_ROOKS
+        } else if minors {
+            ENDGAME_MINORS
+        } else {
+            ENDGAME_PAWNS
+        };
+    }
     if cfg!(feature = "queen-buckets")
         && queens
         && by_count >= FIRST_QUEEN_SPLIT_BUCKET
@@ -109,8 +138,10 @@ pub struct NNUENetwork {
 impl NNUENetwork {
     #[cfg(feature = "hidden256")]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised256.bin");
-    #[cfg(feature = "queen-buckets")]
+    #[cfg(all(feature = "queen-buckets", not(feature = "endgame-buckets")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_qb.bin");
+    #[cfg(feature = "endgame-buckets")]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_eb.bin");
     #[cfg(not(any(feature = "hidden256", feature = "queen-buckets")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised.bin");
 
@@ -205,8 +236,10 @@ pub const DEFAULT_MODEL_PATH: &str = "eval_models/quantised.bin";
 /// Training-run name of the embedded network, kept next to it in `eval_models/quantised.name`.
 #[cfg(feature = "hidden256")]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised256.name");
-#[cfg(feature = "queen-buckets")]
+#[cfg(all(feature = "queen-buckets", not(feature = "endgame-buckets")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_qb.name");
+#[cfg(feature = "endgame-buckets")]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_eb.name");
 #[cfg(not(any(feature = "hidden256", feature = "queen-buckets")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised.name");
 
@@ -538,8 +571,13 @@ impl NNUEService {
     }
 
     pub fn get_output_bucket(board: &Board) -> usize {
-        let queens = board.bitboards[WHITE_QUEEN] | board.bitboards[BLACK_QUEEN];
-        output_bucket(board.occupied.count_ones(), queens != 0)
+        let bb = &board.bitboards;
+        output_bucket(
+            board.occupied.count_ones(),
+            bb[WHITE_QUEEN] | bb[BLACK_QUEEN] != 0,
+            bb[WHITE_ROOK] | bb[BLACK_ROOK] != 0,
+            bb[WHITE_KNIGHT] | bb[BLACK_KNIGHT] | bb[WHITE_BISHOP] | bb[BLACK_BISHOP] != 0,
+        )
     }
 
     /// `sum(clamp(v)^2 * w)`, taken as `(clamp(v) * w) * clamp(v)`: the first product in 16 bits,
@@ -985,6 +1023,8 @@ mod tests {
     const EMBEDDED_NET_FILE: &str =
         if cfg!(feature = "hidden256") {
             "eval_models/quantised256.bin"
+        } else if cfg!(feature = "endgame-buckets") {
+            "eval_models/quantised_eb.bin"
         } else if cfg!(feature = "queen-buckets") {
             "eval_models/quantised_qb.bin"
         } else {
@@ -1293,7 +1333,13 @@ mod tests {
     #[test]
     fn the_output_buckets_match_the_list_shared_with_the_trainer() {
         let text = include_str!("../nnue_training/output_bucket_fens.txt");
-        let column = if cfg!(feature = "queen-buckets") { 2 } else { 1 };
+        let column = if cfg!(feature = "endgame-buckets") {
+            3
+        } else if cfg!(feature = "queen-buckets") {
+            2
+        } else {
+            1
+        };
         let mut checked = 0;
         for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let fields: Vec<&str> = line.split('|').map(str::trim).collect();
@@ -1310,8 +1356,15 @@ mod tests {
         let reference = |board: &Board| {
             let count: i32 = board.bitboards.iter().map(|bb| bb.count_ones() as i32).sum();
             let by_count = ((count - 2) / 4).clamp(0, 7) as usize;
-            let queens = board.bitboards.iter().enumerate().any(|(i, bb)| i % 6 == 4 && *bb != 0);
-            if cfg!(feature = "queen-buckets") && queens && (2..=5).contains(&by_count) { by_count + 6 } else { by_count }
+            let has = |t: usize| board.bitboards[t] | board.bitboards[t + 6] != 0;
+            let (queens, rooks, minors) = (has(WHITE_QUEEN), has(WHITE_ROOK), has(WHITE_KNIGHT) || has(WHITE_BISHOP));
+            if cfg!(feature = "endgame-buckets") && by_count == 1 {
+                if queens { 15 } else if rooks && minors { 1 } else if rooks { 12 } else if minors { 13 } else { 14 }
+            } else if cfg!(feature = "queen-buckets") && queens && (2..=5).contains(&by_count) {
+                by_count + 6
+            } else {
+                by_count
+            }
         };
         let mut checked = 0;
         for mut board in crate::eval_service::tests::random_positions(16, 120, 0x5EED_0B0C) {

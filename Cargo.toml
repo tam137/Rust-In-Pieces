@@ -34,6 +34,10 @@ hidden256 = []
 # `quantised_qb.name`, both untracked); for comparison builds of networks trained with the trainer's
 # feature of the same name. Off by default. Not combinable with `hidden256`.
 queen-buckets = []
+# Roadmap 9.2b, on top of `queen-buckets`: 16 output buckets - bucket 1 (6-9 pieces) split by material
+# type (rooks and minor pieces stay 1, rooks only 12, minor pieces only 13, pawns only 14, any queen 15).
+# Embeds `eval_models/quantised_eb.bin` (name in `quantised_eb.name`, both untracked).
+endgame-buckets = ["queen-buckets"]
 
 [build-dependencies]
 # Compiles the vendored Fathom tablebase prober (third_party/fathom, MIT).

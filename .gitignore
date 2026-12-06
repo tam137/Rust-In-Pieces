@@ -44,6 +44,8 @@ eval_models/quantised256.name
 # The twelve-bucket network embedded by the `queen-buckets` feature (comparison builds, roadmap 9.2).
 eval_models/quantised_qb.bin
 eval_models/quantised_qb.name
+eval_models/quantised_eb.bin
+eval_models/quantised_eb.name
 
 # rip-datagen run in the repository by mistake: its configuration and data stay out of git.
 /rip-datagen.toml

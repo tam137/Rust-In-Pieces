@@ -36,6 +36,18 @@ class Split(unittest.TestCase):
         self.assertEqual(len(out) % sob.ALIGN, 0)
         self.assertEqual(len(out), len(network(hidden, 12)))
 
+    def test_16_buckets_copy_bucket_1_into_12_to_15(self):
+        hidden = 4
+        out = sob.split(network(hidden, 8), hidden, 16)
+        ft = (sob.INPUT_BUCKETS * sob.INPUT_SIZE * hidden + hidden) * 2
+        per = 2 * hidden
+        weights = struct.unpack_from(f"<{16 * per}h", out, ft)
+        for new in range(12, 16):
+            self.assertEqual(weights[new * per:(new + 1) * per], weights[per:2 * per])
+        biases = struct.unpack_from("<16h", out, ft + 16 * per * 2)
+        self.assertEqual(biases[12:], (-2, -2, -2, -2))
+        self.assertEqual(len(out), len(network(hidden, 16)))
+
     def test_a_file_of_the_wrong_size_is_refused(self):
         with self.assertRaises(ValueError):
             sob.split(network(4, 12), 4)

@@ -31,7 +31,8 @@ use suprah_nnue_trainer::{
 };
 use bullet::game::formats::bulletformat::ChessBoard;
 
-/// Output buckets with the queen axis of roadmap 9.2 (`suprah_nnue_trainer::output_bucket`).
+/// Output buckets with the queen axis of roadmap 9.2, and with `endgame-buckets` the endgame types
+/// of 9.2b (`suprah_nnue_trainer::output_bucket`).
 #[derive(Clone, Copy, Default)]
 pub struct QueenBuckets;
 
@@ -44,7 +45,7 @@ impl OutputBuckets<ChessBoard> for QueenBuckets {
 }
 
 /// The output buckets of this build: bullet's `MaterialCount<8>` as for every network so far, or
-/// the queen axis with the feature `queen-buckets`.
+/// [`QueenBuckets`] with the feature `queen-buckets` (and `endgame-buckets`, which it includes).
 #[cfg(not(feature = "queen-buckets"))]
 type Outputs = MaterialCount<OUTPUT_BUCKETS>;
 #[cfg(feature = "queen-buckets")]
@@ -296,7 +297,13 @@ mod tests {
     /// `nnue_service` test reads the same list. With 8 buckets it also equals `MaterialCount<8>`.
     #[test]
     fn the_output_buckets_match_the_list_shared_with_the_engine() {
-        let column = if cfg!(feature = "queen-buckets") { 2 } else { 1 };
+        let column = if cfg!(feature = "endgame-buckets") {
+            3
+        } else if cfg!(feature = "queen-buckets") {
+            2
+        } else {
+            1
+        };
         let mut checked = 0;
         for line in include_str!("../output_bucket_fens.txt").lines() {
             if line.starts_with('#') || line.trim().is_empty() {

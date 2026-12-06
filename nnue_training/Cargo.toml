@@ -22,6 +22,8 @@ cpu = ["bullet/cpu"]
 # Roadmap 9.2: twelve output buckets, buckets 2-5 (10-25 pieces) split by queens on the board
 # (`output_bucket`); the engine's feature of the same name loads these networks.
 queen-buckets = []
+# Roadmap 9.2b, on top of `queen-buckets`: 16 output buckets, bucket 1 (6-9 pieces) split by material type.
+endgame-buckets = ["queen-buckets"]
 
 [[bin]]
 name = "suprah-nnue-trainer"

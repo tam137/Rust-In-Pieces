@@ -217,6 +217,13 @@ tested against `output_bucket_fens.txt`; `scripts/split_output_buckets.py` turns
 into an equivalent 12-bucket one (buckets 8-11 copy 2-5), which `rip-netcheck --features
 queen-buckets` must score exactly as the original.
 
+**Endgame types in bucket 1 (roadmap 9.2b, experimental).** The feature `endgame-buckets` (it includes
+`queen-buckets`) splits bucket 1 (6-9 pieces) by material type: rooks and minor pieces stay 1, rooks only
+go to 12, minor pieces only to 13, pawns only to 14, any queen to 15 - 16 buckets. Bucket 0 (2-5 pieces)
+stays one bucket: with Syzygy tables the engine reads those positions from the tables and `rip-datagen`
+1.2.0 records none. The engine embeds `eval_models/quantised_eb.bin`; `split_output_buckets.py --buckets 16`
+makes the equivalent network for the end-to-end check.
+
 **Only one GPU process at a time.** On the RDNA3 iGPU a second compute process (even a short
 evaluation) next to a running training hung the GPU scheduler; the driver reset the GPU and the
 training aborted with `hipErrorLaunchFailure` (2026-11-11). Evaluations beside a training run use a
