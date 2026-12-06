@@ -15,7 +15,9 @@
 //!   the move limit, or is adjudicated: a win when |score| stays at or above the win threshold for
 //!   several plies, a draw when |score| stays within the draw band for several plies late enough;
 //! - records only quiet positions: not in check, best move neither capture nor promotion, no mate
-//!   score.
+//!   or tablebase score;
+//! - with Syzygy tables (`syzygy_path`, rip-datagen 1.2.0) ends at the first position the tables
+//!   cover, with the tables' result under the fifty-move rule; the search probes them as well.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32};
@@ -68,6 +70,8 @@ pub struct GameSettings {
     /// Range of random-phase plies after the book (random with `random_prob`, else searched).
     pub book_random_min: u32,
     pub book_random_max: u32,
+    /// Syzygy tables (`syzygy_path`); the runner loads them once. `None` plays as before 1.2.0.
+    pub syzygy_path: Option<String>,
 }
 
 impl Default for GameSettings {
@@ -93,6 +97,7 @@ impl Default for GameSettings {
             book_plies_max: 16,
             book_random_min: 2,
             book_random_max: 4,
+            syzygy_path: None,
         }
     }
 }
@@ -154,6 +159,22 @@ pub fn is_recordable(in_check: bool, best_move: &Turn, score_white: i16) -> bool
         && best_move.capture == 0
         && !best_move.is_promotion()
         && score_white.abs() < MATE_SCORE_THRESHOLD
+        && score_white.abs() < crate::syzygy::TB_WIN_IN_MAX_PLY
+}
+
+/// The result of a game that has reached a position the loaded Syzygy tables cover, by a capture
+/// or a pawn move (`halfmove_clock` 0, the fresh counter a WDL table needs): the tables' value
+/// under the fifty-move rule, so a cursed win and a blessed loss are draws. `None` otherwise.
+pub fn tablebase_outcome(board: &Board, halfmove_clock: u32) -> Option<Outcome> {
+    if halfmove_clock != 0 {
+        return None;
+    }
+    let wdl = crate::syzygy::probe_wdl(board)?;
+    Some(match (wdl.signum(), board.white_to_move) {
+        (0, _) => Outcome::Draw,
+        (1, true) | (-1, false) => Outcome::WhiteWin,
+        _ => Outcome::BlackWin,
+    })
 }
 
 /// Win and draw adjudication over consecutive searched plies.
@@ -279,6 +300,8 @@ pub struct Counters {
     pub book_plies: u64,
     /// Searches stopped by the hard node limit.
     pub hard_stops: u64,
+    /// Games ended by the Syzygy tables.
+    pub tb_adjudicated: u64,
     pub plies: u64,
     pub white_wins: u64,
     pub draws: u64,
@@ -297,6 +320,8 @@ pub struct GameRecord {
     pub opening: Vec<String>,
     /// Searches of this game stopped by the hard node limit.
     pub hard_stops: u32,
+    /// Whether the Syzygy tables decided the result.
+    pub tb_adjudicated: bool,
 }
 
 impl Counters {
@@ -307,6 +332,7 @@ impl Counters {
         self.skipped += game.skipped as u64;
         self.book_plies += game.opening.len() as u64;
         self.hard_stops += game.hard_stops as u64;
+        self.tb_adjudicated += game.tb_adjudicated as u64;
         let Some(lines) = &game.lines else {
             self.dropped += 1;
             return;
@@ -543,6 +569,7 @@ impl Generator {
         let mut positions: Vec<(String, i16)> = Vec::new();
         let (mut ply, mut halfmove_clock, mut filtered, mut skipped) = (0u32, 0u32, 0u32, 0u32);
 
+        let mut tb_adjudicated = false;
         let outcome = loop {
             let (moves, in_check) = self.legal_moves(&mut board);
             if let Some(outcome) = game_end(
@@ -553,6 +580,12 @@ impl Generator {
                 ply,
                 self.cfg.max_moves,
             ) {
+                break outcome;
+            }
+            if self.cfg.syzygy_path.is_some()
+                && let Some(outcome) = tablebase_outcome(&board, halfmove_clock)
+            {
+                tb_adjudicated = true;
                 break outcome;
             }
 
@@ -592,6 +625,7 @@ impl Generator {
                         outcome: None,
                         opening,
                         hard_stops: self.hard_stops.get(),
+                        tb_adjudicated,
                     };
                 }
                 if !is_recordable(in_check, &turn, score) {
@@ -631,6 +665,7 @@ impl Generator {
             outcome: Some(outcome),
             opening,
             hard_stops: self.hard_stops.get(),
+            tb_adjudicated,
         }
     }
 }
@@ -888,6 +923,43 @@ mod tests {
             .hard_limit(),
             7777
         );
+    }
+
+    /// rip-datagen 1.2.0: a game that reaches a covered position by a capture ends with the
+    /// tables' result for White; not after a quiet move (the WDL tables need a fresh counter).
+    #[test]
+    #[ignore = "needs the Syzygy tables in SYZYGY_PATH; run with --ignored syzygy only"]
+    fn syzygy_games_end_with_the_tablebase_result() {
+        if !crate::syzygy::tests::load() {
+            return;
+        }
+        let outcome = |fen: &str, clock: u32| tablebase_outcome(&FenService.set_fen(fen), clock);
+        // K+Q against K, either side to move: White wins.
+        assert_eq!(outcome("4k3/8/8/8/8/8/8/3QK3 w - - 0 1", 0), Some(Outcome::WhiteWin));
+        assert_eq!(outcome("4k3/8/8/8/8/8/8/3QK3 b - - 0 1", 0), Some(Outcome::WhiteWin));
+        assert_eq!(outcome("3qk3/8/8/8/8/8/8/4K3 w - - 0 1", 0), Some(Outcome::BlackWin));
+        // K+R against K+R: a draw.
+        assert_eq!(outcome("1r2k3/8/8/8/8/8/8/R5K1 w - - 0 1", 0), Some(Outcome::Draw));
+        // Not after a quiet move, and not with six pieces.
+        assert_eq!(outcome("4k3/8/8/8/8/8/8/3QK3 w - - 3 1", 3), None);
+        assert_eq!(outcome("r3k3/p7/8/8/8/8/P7/R3K2N w - - 0 1", 0), None);
+        // A whole game with the tables ends by them and records no covered or tablebase score.
+        let mut generator = Generator::new(GameSettings {
+            syzygy_path: Some(std::env::var("SYZYGY_PATH").unwrap()),
+            ..small(11)
+        });
+        let mut ended_by_table = 0;
+        for _ in 0..6 {
+            let game = generator.play_game();
+            ended_by_table += game.tb_adjudicated as u32;
+            for line in game.lines.iter().flatten() {
+                let score: i32 = line.split(" | ").nth(1).unwrap().trim().parse().unwrap();
+                assert!(score.abs() < crate::syzygy::TB_WIN_IN_MAX_PLY as i32, "{line}");
+                let pieces = line.split(' ').next().unwrap().chars().filter(char::is_ascii_alphabetic).count();
+                assert!(pieces > 5, "{line}");
+            }
+        }
+        eprintln!("{ended_by_table} of 6 games ended by the tables");
     }
 
     fn play(seed: u64, games: usize) -> Vec<String> {

@@ -18,6 +18,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   default 32x**. `batch.log`, `stats` and `MANIFEST.json` count the stops (`hard_stops`), the manifest's
   `settings.hard_nodes` holds the effective limit. Games that never reach the limit are unchanged.
 
+- **Syzygy endgame tablebases** (3-5 pieces) through the vendored Fathom prober (`third_party/fathom`,
+  MIT, compiled by `build.rs` with the `cc` crate; Rust side `src/syzygy.rs`). UCI option `SyzygyPath`
+  (empty by default: the search is tree-identical to before, `measure_throughput` 14/14). With tables the
+  search scores a covered position reached by a capture or a pawn move from its WDL table (win
+  `28000 - ply`, below every mate score, loss its negation, draw 0; cursed wins and blessed losses count as
+  draws), and a covered root is played by its DTZ move, which keeps the result under the fifty-move rule.
+- **`rip-datagen` 1.2.0:** `syzygy_path` - the generator's search probes the tables and a game ends at the
+  first covered position with the tables' result; covered positions and tablebase scores are not recorded.
+  Counter `tb_adjudicated`, manifest `settings.syzygy_pieces`.
+
 ## [V0.61.0-NNUE] - 2026-11-30
 
 - **Net `r6r5mix2gh512w02`**: same width (2×512), WDL 0.2 and trainer as `r5rnd1gh512w02` (v0.60.0-NNUE), trained

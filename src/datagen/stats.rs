@@ -390,6 +390,11 @@ pub fn render(s: &Summary, data_dir: &str, width: usize) -> String {
             ),
         ),
         (
+            "games ended by tablebase",
+            format!("{} ({:.1} % of the recorded games)", t.tb_adjudicated,
+                100.0 * t.tb_adjudicated as f64 / t.games.max(1) as f64),
+        ),
+        (
             "hard node stops",
             format!(
                 "{} ({:.4} % of the searched positions)",

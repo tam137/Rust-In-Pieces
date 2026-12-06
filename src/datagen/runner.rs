@@ -92,6 +92,13 @@ pub fn run(
     if let Some(book) = &cfg.settings.book {
         super::generator::load_book(book)?;
     }
+    // Once for every thread: the tables are global to the process (`crate::syzygy`).
+    if let Some(tables) = &cfg.settings.syzygy_path {
+        match crate::syzygy::init(tables)? {
+            0 => return Err(format!("syzygy_path {tables}: no Syzygy tables found")),
+            _ => {}
+        }
+    }
     let (base_seed, seed_random) = match cfg.seed {
         SeedChoice::Random => (random_base_seed(), true),
         SeedChoice::Fixed(seed) => (seed, false),
@@ -288,6 +295,7 @@ pub fn sum(counters: &[Counters]) -> Counters {
         a.skipped += c.skipped;
         a.book_plies += c.book_plies;
         a.hard_stops += c.hard_stops;
+        a.tb_adjudicated += c.tb_adjudicated;
         a.plies += c.plies;
         a.white_wins += c.white_wins;
         a.draws += c.draws;

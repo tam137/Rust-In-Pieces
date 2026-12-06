@@ -337,6 +337,14 @@ $EDITOR rip-datagen.toml                     # source, data_dir, threads, games,
   reproduces a run. Before it a single exploding iteration could hold a thread for over half an hour
   (and `stop` with it). `batch.log`, `stats` and `MANIFEST.json` count the stops (`hard_stops`); the
   manifest's `settings.hard_nodes` is the effective limit.
+- **Syzygy tables** (rip-datagen 1.2.0): `syzygy_path` names the directories of the tables
+  (`:`-separated, relative to the configuration file; empty = off, the default). With them the
+  search probes the tables and a game ends at the first position they cover - always reached by a
+  capture, so the fifty-move counter is fresh - with their result under the fifty-move rule (a
+  cursed win or blessed loss is a draw). Covered positions and tablebase scores are never recorded.
+  `MANIFEST.json` holds the covered piece count as `settings.syzygy_pieces` (not the path) and the
+  games ended this way as `tb_adjudicated`. Batches with and without tables are different data;
+  keep them in separate sets (r8 against r7).
 - **One run, one batch:** `<data_dir>/<YYYYMMDD-HHMMSS>_<base seed>/` with `part_<i>.txt` per thread
   (whole games only, `fen | score | result`, both from White's view), `batch.log` and
   `MANIFEST.json`. Ctrl+C lets every thread finish its game and ends the run with status

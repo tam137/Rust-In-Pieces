@@ -103,6 +103,9 @@ max_moves = {max_moves}
 hash_entries = {hash}
 # Share of the recordable positions that is written, in (0, 1]: fewer positions per game.
 sample = {sample:?}
+# Syzygy tables (directories separated by ':'), empty for none. With them the search probes them
+# and a game ends at the first position they cover, with their result (fifty-move rule included).
+syzygy_path = \"\"
 
 # --- book opening (optional) --------------------------------------------------------------------
 # Polyglot book; empty keeps the random opening above. Use a book that is not the source of the
@@ -342,6 +345,11 @@ fn apply(cfg: &mut RunConfig, key: &str, value: Value, base: &Path) -> Result<()
             let text = string(value)?;
             g.book = (!text.is_empty()).then(|| path(base, &text).to_string_lossy().into_owned());
         }
+        "syzygy_path" => {
+            let text = string(value)?;
+            g.syzygy_path =
+                (!text.is_empty()).then(|| path(base, &text).to_string_lossy().into_owned());
+        }
         "book_plies_min" => g.book_plies_min = int(value)?,
         "book_plies_max" => g.book_plies_max = int(value)?,
         "book_random_plies_min" => g.book_random_min = int(value)?,
@@ -514,6 +522,17 @@ mod tests {
             ),
             (6, 10, 1, 3)
         );
+    }
+
+    #[test]
+    fn the_tablebase_path_is_read_relative_and_off_by_default() {
+        assert_eq!(parse_here("").unwrap().settings.syzygy_path, None);
+        assert_eq!(parse_here("syzygy_path = \"\"").unwrap().settings.syzygy_path, None);
+        assert_eq!(
+            parse_here("syzygy_path = \"tb\"").unwrap().settings.syzygy_path.as_deref(),
+            Some("/cfg/tb")
+        );
+        assert!(template(4).contains("\nsyzygy_path = \"\"\n"));
     }
 
     #[test]

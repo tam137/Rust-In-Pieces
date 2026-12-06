@@ -117,6 +117,12 @@ pub fn settings_json(g: &GameSettings) -> Json {
         ("nodes", Json::UInt(g.nodes)),
         // The effective hard limit, also when it is automatic (since rip-datagen 1.1.0).
         ("hard_nodes", Json::UInt(g.hard_limit())),
+        // The piece count the loaded Syzygy tables cover (0 without), not their path: a path
+        // names the machine (since rip-datagen 1.2.0).
+        (
+            "syzygy_pieces",
+            Json::UInt(if g.syzygy_path.is_some() { crate::syzygy::largest() as u64 } else { 0 }),
+        ),
         ("random_plies_min", Json::UInt(g.random_plies_min as u64)),
         ("random_plies_max", Json::UInt(g.random_plies_max as u64)),
         ("random_prob", Json::UInt(g.random_prob as u64)),
@@ -159,6 +165,7 @@ pub fn counters_json(c: &Counters, done: bool) -> Json {
         ("plies", Json::UInt(c.plies)),
         ("book_plies", Json::UInt(c.book_plies)),
         ("hard_stops", Json::UInt(c.hard_stops)),
+        ("tb_adjudicated", Json::UInt(c.tb_adjudicated)),
         ("white_wins", Json::UInt(c.white_wins)),
         ("draws", Json::UInt(c.draws)),
         ("black_wins", Json::UInt(c.black_wins)),
