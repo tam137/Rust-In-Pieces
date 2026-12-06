@@ -30,6 +30,10 @@ nnue-prof = []
 # builds only. Off by default: the release binary has 512 neurons and `eval_models/quantised.bin`.
 hidden256 = []
 
+[build-dependencies]
+# Compiles the vendored Fathom tablebase prober (third_party/fathom, MIT).
+cc = "1"
+
 [dev-dependencies]
 # Parity test of `rip-netcheck dedup` against the record format of the trainer (Matt-Magie step 114).
 bulletformat = "=1.8.0"

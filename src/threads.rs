@@ -47,6 +47,7 @@ pub fn uci_options(defaults: &Config) -> Vec<String> {
         format!("option name ThreatMinorAttacksQueen type spin default {} min 0 max 200", defaults.threat_minor_attacks_queen),
         format!("option name ThreatRookAttacksQueen type spin default {} min 0 max 200", defaults.threat_rook_attacks_queen),
         "option name LogPath type string default <empty>".to_string(),
+        "option name SyzygyPath type string default <empty>".to_string(),
         format!("option name ConnectedPassedPawnMg type spin default {} min -500 max 500", defaults.connected_passed_pawn_mg),
         format!("option name ConnectedPassedPawnEg type spin default {} min -500 max 500", defaults.connected_passed_pawn_eg),
         format!("option name KnightOutpostTrueMg type spin default {} min -500 max 500", defaults.knight_outpost_true_mg),

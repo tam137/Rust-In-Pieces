@@ -62,6 +62,18 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                                     // The book may have been named before it was switched on.
                                     book.preload_or_exit(&active_config, Some(&logger));
                                 }
+                                crate::config::UciOptionEffect::SyzygyPathChanged => {
+                                    // Matt-Magie step 121: the tables are global to the process.
+                                    match crate::syzygy::init(&active_config.syzygy_path) {
+                                        Ok(0) if active_config.syzygy_path.is_empty() => {
+                                            stdout.write("info string Syzygy tables off");
+                                        }
+                                        Ok(pieces) => stdout.write(&format!(
+                                            "info string Syzygy tables up to {} pieces from {}",
+                                            pieces, active_config.syzygy_path)),
+                                        Err(e) => stdout.write(&format!("info string {}", e)),
+                                    }
+                                }
                                 crate::config::UciOptionEffect::BookCacheChanged => {
                                     if !active_config.cache_book_in_ram {
                                         book.clear_polyglot_cache();
@@ -192,6 +204,18 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                             stdout.write(&format!("bestmove {}", mv_str));
                             game.do_move(&mv_str);
                             logger.send(format!("Only one legal move found. Playing bestmove: {}", mv_str)).ok();
+                            continue;
+                        }
+
+                        // Matt-Magie step 121: a position the Syzygy tables cover is played from them,
+                        // by distance to zeroing - it keeps the result and respects the fifty-move
+                        // rule, which a search cannot see.
+                        if let Some(mv_str) = tablebase_root_move(&game.board, &valid_moves) {
+                            wait_while_pondering(&engine_state);
+                            stdout.write(&mv_str.0);
+                            stdout.write(&format!("bestmove {}", mv_str.1));
+                            game.do_move(&mv_str.1);
+                            logger.send(format!("Tablebase move: {}", mv_str.1)).ok();
                             continue;
                         }
 
@@ -424,6 +448,27 @@ fn proven_better_while_interrupted(previous_best: &crate::model::Turn, result: &
     } else {
         top.eval < result.window_beta
     }
+}
+
+/// The tablebase move of the root, if the Syzygy tables cover it: the `info` line to report and the
+/// move in coordinate notation. The fifty-move counter is the number of plies since the last
+/// capture or pawn move the game history holds (0 for a position set up from a FEN).
+fn tablebase_root_move(board: &crate::model::Board, legal: &crate::model::MoveList) -> Option<(String, String)> {
+    if !crate::syzygy::covers(board) {
+        return None;
+    }
+    let rule50 = board.history_len.saturating_sub(board.irreversible_floor + 1) as u32;
+    let root = crate::syzygy::probe_root(board, rule50)?;
+    let square = |sq: u8| format!("{}{}", (b'a' + sq % 8) as char, (b'1' + sq / 8) as char);
+    let promotion = match root.promotion { 1 => "q", 2 => "r", 3 => "b", 4 => "n", _ => "" };
+    let wanted = format!("{}{}{}", square(root.from), square(root.to), promotion);
+    let mv = legal.moves[..legal.len].iter().map(|t| t.to_algebraic()).find(|m| *m == wanted)?;
+    let score = match root.wdl.signum() {
+        1 => crate::syzygy::TB_WIN_SCORE - 1,
+        -1 => -(crate::syzygy::TB_WIN_SCORE - 1),
+        _ => 0,
+    };
+    Some((format!("info depth 1 score cp {} nodes 0 tbhits 1 pv {}", score, mv), mv))
 }
 
 /// The `MultiPV` ranking (`task.md` 8.2): the lines of the depth being searched, `current`, best

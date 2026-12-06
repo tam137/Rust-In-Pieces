@@ -23,6 +23,7 @@ pub mod search_diag;
 pub mod search_service;
 pub mod service;
 pub mod stdout_wrapper;
+pub mod syzygy;
 pub mod threads;
 pub mod time_check;
 pub mod uci_parser_service;

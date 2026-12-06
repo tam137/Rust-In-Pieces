@@ -1445,6 +1445,8 @@ pub struct Stats {
     /// UCI `go nodes`: the search stops once `calculated_nodes` reaches this many visited
     /// positions, checked where the clock is checked. `None` sets no limit.
     pub node_limit: Option<usize>,
+    /// Positions answered by a Syzygy table (Matt-Magie step 121).
+    pub tb_hits: u64,
 }
 
 impl Stats {
@@ -1464,6 +1466,7 @@ impl Stats {
             hashfull: 0,
             logging: Vec::default(),
             node_limit: None,
+            tb_hits: 0,
          }
     }
 

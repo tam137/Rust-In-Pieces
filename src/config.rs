@@ -440,6 +440,9 @@ pub struct Config {
     /// A non-pawn entry is read as `entry / corr_hist_non_pawn_div` centipawns.
     pub corr_hist_non_pawn_div: i16,
     pub log_path: std::sync::Arc<str>,
+    /// UCI `SyzygyPath`: directories of the Syzygy tables (`:`-separated), empty for none. The
+    /// tables themselves live in `crate::syzygy`, loaded by the game thread when this changes.
+    pub syzygy_path: String,
 }
 
 
@@ -709,6 +712,7 @@ impl Config {
             enable_correction_history_non_pawn: true,
             corr_hist_non_pawn_div: 32,
             log_path: std::sync::Arc::from(""),
+            syzygy_path: String::new(),
         }
     }
 
@@ -1407,6 +1411,8 @@ pub enum UciOptionEffect {
     BookEnabledChanged,
     /// `CacheBookInRam` changed: drop the cache when it is now off.
     BookCacheChanged,
+    /// `SyzygyPath` changed: load the tables from the new path (or unload them).
+    SyzygyPathChanged,
 }
 
 impl Config {
@@ -1525,6 +1531,10 @@ impl Config {
             "threatminorattacksqueen" => if let Ok(v) = value.parse::<i16>() { self.threat_minor_attacks_queen = v; },
             "threatrookattacksqueen" => if let Ok(v) = value.parse::<i16>() { self.threat_rook_attacks_queen = v; },
             "logpath" => { self.log_path = std::sync::Arc::from(value.as_str()); },
+            "syzygypath" => {
+                self.syzygy_path = if value == "<empty>" { String::new() } else { value.to_string() };
+                return UciOptionEffect::SyzygyPathChanged;
+            },
             "bookfile" => {
                 // `<empty>` is how UCI spells the empty string, and the advertised default: a GUI
                 // that echoes it back must get the embedded book, not a file called `<empty>`.

@@ -935,6 +935,43 @@ impl SearchService {
             }
         }
 
+        // Syzygy tablebases (Matt-Magie step 121). A position with few enough pieces, reached by a
+        // capture or a pawn move (a fresh fifty-move counter, which a WDL table needs) and without
+        // a castling right, has a known value, and the node returns it: `TB_WIN_SCORE - ply` for a
+        // win, its negation for a loss, 0 for a draw (also a win or loss the fifty-move rule
+        // turns into one). It is taken as exact. A faster mate inside the table is not searched
+        // for - the root plays a covered position from the table anyway - while a mate the search
+        // finds before the table still scores above every tablebase win. Stored deeper than any
+        // search reaches. Without tables `largest()` is 0 and nothing changes.
+        if depth > 0
+            && excluded_move.is_none()
+            && crate::syzygy::largest() != 0
+            && board.history_len > 0
+            && board.irreversible_floor + 1 == board.history_len
+            && let Some(wdl) = crate::syzygy::probe_wdl(board)
+        {
+            stats.tb_hits += 1;
+            let value = match wdl.signum() {
+                1 => crate::syzygy::TB_WIN_SCORE - ply as i16,
+                -1 => -(crate::syzygy::TB_WIN_SCORE - ply as i16),
+                _ => 0,
+            };
+            if config.use_zobrist {
+                context.zobrist_table.insert_entry(
+                    board.cached_hash,
+                    crate::zobrist::TranspositionEntry {
+                        key: board.cached_hash,
+                        eval: value,
+                        depth: (depth + 6).min(i8::MAX as i32) as i8,
+                        entry_type: crate::zobrist::TranspositionType::Exact,
+                        best_move: crate::zobrist::TranspositionEntry::compress_move(None),
+                        static_eval: node_static_eval,
+                    },
+                );
+            }
+            return (None, value);
+        }
+
         // Window actually searched, captured *after* a Transposition Table hit may have
         // narrowed alpha/beta. The bound stored below must describe the search that was
         // really performed: classifying a fail-soft score against the pre-narrowing window
@@ -4916,6 +4953,25 @@ mod tests {
             &mut board, depth, white, &mut stats, &config, &service,
             &fresh_engine_state(), std::time::Instant::now(), None, None,
         ).get_eval()
+    }
+
+    /// Matt-Magie step 121: the capture into a covered position is scored from the Syzygy table -
+    /// a tablebase win above every evaluation and below every mate score, colour-symmetric.
+    #[test]
+    #[ignore = "needs the Syzygy tables in SYZYGY_PATH; run with --ignored only"]
+    fn syzygy_a_capture_into_a_won_ending_scores_as_a_tablebase_win() {
+        if !crate::syzygy::tests::load() {
+            return;
+        }
+        // Qxd2 leaves K+Q against K, a win but no mate within the depth.
+        let white = search_score("4k3/8/8/8/8/8/3r4/3QK3 w - - 0 1", 4);
+        let black = search_score("3qk3/3R4/8/8/8/8/8/4K3 b - - 0 1", 4);
+        assert!(white >= crate::syzygy::TB_WIN_IN_MAX_PLY && white < crate::model::MATE_SCORE_THRESHOLD,
+            "white: {white}");
+        assert_eq!(black, -white, "the colour mirror scores the same from the other side");
+        // Rxd8+ Kxd8 trades into K v K: a draw the table reports at once.
+        let drawn = search_score("3rk3/8/8/8/8/8/8/3RK3 w - - 0 1", 4);
+        assert!(drawn.abs() < 200, "drawn: {drawn}");
     }
 
     #[test]
