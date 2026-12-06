@@ -61,6 +61,19 @@ class Census(unittest.TestCase):
         rec[8 + 5] = 0x44
         self.assertEqual(bc.classify(bytes(rec))[:2], (2, "none"))
 
+    def test_endgame_classes_by_material_type(self):
+        cases = [
+            ("4k3/p7/8/8/8/8/P7/4K3 w - - 0 1", (4, "pawns")),
+            ("4k3/8/8/8/8/8/8/4K3 w - - 0 1", (2, "pawns")),
+            ("r3k3/p7/8/8/8/8/P7/R3K3 b - - 0 1", (6, "rooks")),
+            ("4k3/p4n2/8/8/8/8/P7/2B1K3 w - - 0 1", (6, "minors")),
+            ("r3k3/p7/8/8/8/8/P7/2B1K3 w - - 0 1", (6, "rooks_minors")),
+            ("3qk3/8/8/8/8/8/8/R3K3 w - - 0 1", (4, "queens")),
+        ]
+        for fen, expected in cases:
+            self.assertEqual(bc.endgame_class(record(fen)), expected, fen)
+        self.assertIsNone(bc.endgame_class(record("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")))
+
     def test_buckets_match_material_count_8(self):
         self.assertEqual([bc.bucket(p) for p in (2, 5, 6, 9, 10, 29, 30, 32)], [0, 0, 1, 1, 2, 6, 7, 7])
 
