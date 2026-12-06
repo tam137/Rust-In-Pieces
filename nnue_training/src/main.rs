@@ -11,7 +11,7 @@ compile_error!("select a backend: --features hip (AMD GPU) or --features cpu (te
 use bullet::{
     game::{
         inputs::{ChessBucketsMirrored, get_num_buckets},
-        outputs::MaterialCount,
+        outputs::{MaterialCount, OutputBuckets},
     },
     nn::{
         InitSettings, Shape,
@@ -27,8 +27,28 @@ use bullet::{
 use suprah_nnue_trainer::{
     BATCH_SIZE, BUCKET_LAYOUT, Command, Config, EvalRequest, INITIAL_LR, INPUT_BUCKETS, INPUT_SIZE,
     OUTPUT_BUCKETS, PadRequest, QA, QB, USAGE, expected_quantised_bytes, format_reference_line,
-    pad_network, parse_args, reference_fens,
+    pad_network, parse_args, record_bucket, reference_fens,
 };
+use bullet::game::formats::bulletformat::ChessBoard;
+
+/// Output buckets with the queen axis of roadmap 9.2 (`suprah_nnue_trainer::output_bucket`).
+#[derive(Clone, Copy, Default)]
+pub struct QueenBuckets;
+
+impl OutputBuckets<ChessBoard> for QueenBuckets {
+    const BUCKETS: usize = OUTPUT_BUCKETS;
+
+    fn bucket(&self, pos: &ChessBoard) -> u8 {
+        record_bucket(pos.occ(), &pos.pcs) as u8
+    }
+}
+
+/// The output buckets of this build: bullet's `MaterialCount<8>` as for every network so far, or
+/// the queen axis with the feature `queen-buckets`.
+#[cfg(not(feature = "queen-buckets"))]
+type Outputs = MaterialCount<OUTPUT_BUCKETS>;
+#[cfg(feature = "queen-buckets")]
+type Outputs = QueenBuckets;
 
 /// Bound of the feature-transformer weights; tighter than bullet's default because the
 /// factoriser is added to every bucket.
@@ -46,7 +66,7 @@ const _: () = assert!(NUM_INPUT_BUCKETS == INPUT_BUCKETS);
 type Trainer = ValueTrainer<
     <AdamW as bullet::nn::optimiser::OptimiserType>::Optimiser,
     ChessBucketsMirrored,
-    MaterialCount<OUTPUT_BUCKETS>,
+    Outputs,
 >;
 
 /// `pad`: reads a quantised network, widens it with zero neurons and writes it.
@@ -118,7 +138,7 @@ fn build_trainer(hidden: usize) -> Trainer {
         .dual_perspective()
         .optimiser(AdamW)
         .inputs(ChessBucketsMirrored::new(BUCKET_LAYOUT))
-        .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
+        .output_buckets(Outputs::default())
         .save_format(&[
             SavedFormat::id("l0w")
                 .transform(|store, weights| {
@@ -264,4 +284,34 @@ fn print_config(cfg: &Config) {
         println!("Load weights    : {file}");
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    /// Roadmap 9.2: the trainer gives every position of the list shared with the engine the bucket
+    /// the list names for this build (column 2: 8 buckets, column 3: `queen-buckets`); the engine's
+    /// `nnue_service` test reads the same list. With 8 buckets it also equals `MaterialCount<8>`.
+    #[test]
+    fn the_output_buckets_match_the_list_shared_with_the_engine() {
+        let column = if cfg!(feature = "queen-buckets") { 2 } else { 1 };
+        let mut checked = 0;
+        for line in include_str!("../output_bucket_fens.txt").lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let pos = ChessBoard::from_str(&format!("{} | 0 | 0.5", fields[0])).unwrap();
+            let expected: u8 = fields[column].parse().unwrap();
+            assert_eq!(Outputs::default().bucket(&pos), expected, "{line}");
+            assert_eq!(QueenBuckets.bucket(&pos), expected, "{line}");
+            if !cfg!(feature = "queen-buckets") {
+                assert_eq!(MaterialCount::<8>.bucket(&pos), expected, "{line}");
+            }
+            checked += 1;
+        }
+        assert!(checked >= 60, "only {checked} positions");
+    }
 }

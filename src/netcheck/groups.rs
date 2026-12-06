@@ -11,27 +11,36 @@ use crate::nnue_service::{NNUE_OUTPUT_BUCKETS, NNUEService};
 /// Search scores at least this large (centipawns) with a drawn game are the fortress candidates.
 pub const DRAWN_BIG_SCORE_CP: i32 = 300;
 
+/// The group names around the output buckets. The `queen-buckets` build has four more buckets
+/// (roadmap 9.2): `bucket8`-`bucket11` are buckets 2-5 with a queen on the board.
+macro_rules! group_names {
+    ($($bucket:literal),*) => {
+        [
+            "all",
+            $($bucket,)*
+            "queens_none",
+            "queens_one_side",
+            "queens_both",
+            "opposite_bishops",
+            "rook_ending",
+            "rook_ending_rook_pawn",
+            "pawn_ending",
+            "rook_against_minor",
+            "drawn_big_score",
+        ]
+    };
+}
+
 /// Every group, in report order. Index into this list is the group's id.
-pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = [
-    "all",
-    "bucket0",
-    "bucket1",
-    "bucket2",
-    "bucket3",
-    "bucket4",
-    "bucket5",
-    "bucket6",
-    "bucket7",
-    "queens_none",
-    "queens_one_side",
-    "queens_both",
-    "opposite_bishops",
-    "rook_ending",
-    "rook_ending_rook_pawn",
-    "pawn_ending",
-    "rook_against_minor",
-    "drawn_big_score",
-];
+#[cfg(not(feature = "queen-buckets"))]
+pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = group_names!(
+    "bucket0", "bucket1", "bucket2", "bucket3", "bucket4", "bucket5", "bucket6", "bucket7"
+);
+#[cfg(feature = "queen-buckets")]
+pub const GROUP_NAMES: [&str; 1 + NNUE_OUTPUT_BUCKETS + 3 + 6] = group_names!(
+    "bucket0", "bucket1", "bucket2", "bucket3", "bucket4", "bucket5", "bucket6", "bucket7",
+    "bucket8", "bucket9", "bucket10", "bucket11"
+);
 
 const ALL: usize = 0;
 const BUCKET0: usize = 1;

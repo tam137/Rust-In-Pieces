@@ -207,6 +207,9 @@ fn nnue_compat_extra_material_has_the_right_sign() {
     }
 }
 
+/// The `queen-buckets` build has no bullet counterpart; there the list shared with the trainer
+/// (`nnue_training/output_bucket_fens.txt`, test in `nnue_service`) holds the buckets.
+#[cfg(not(feature = "queen-buckets"))]
 #[test]
 fn nnue_compat_output_bucket_matches_the_trainer() {
     // bullet `MaterialCount<8>`: (occupied squares - 2) / ceil(32 / 8).

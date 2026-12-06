@@ -206,6 +206,17 @@ cargo test --features cpu                                     # unit tests, no G
 HIP_PATH=/usr GCN_ARCH_NAME=gfx1100 cargo build --release --features hip
 ```
 
+**Output buckets with a queen axis (roadmap 9.2, experimental).** The feature `queen-buckets`
+(trainer and engine alike) uses 12 output buckets instead of 8: buckets 2-5 (10-25 pieces) move to
+8-11 when a queen of either side is on the board; the boundaries come from
+`scripts/bucket_census.py` (9.1). Build it beside the normal trainer, for example
+`cargo build --release --features hip,queen-buckets --target-dir target/hip-qb`, and train with
+`TRAINER` pointing there. The engine embeds `eval_models/quantised_qb.bin` with
+`--features queen-buckets`. Trainer and engine take the bucket from the same function and are both
+tested against `output_bucket_fens.txt`; `scripts/split_output_buckets.py` turns an 8-bucket network
+into an equivalent 12-bucket one (buckets 8-11 copy 2-5), which `rip-netcheck --features
+queen-buckets` must score exactly as the original.
+
 **Only one GPU process at a time.** On the RDNA3 iGPU a second compute process (even a short
 evaluation) next to a running training hung the GPU scheduler; the driver reset the GPU and the
 training aborted with `hipErrorLaunchFailure` (2026-11-11). Evaluations beside a training run use a
@@ -420,6 +431,7 @@ sees. The hidden size is fixed at compile time; a build refuses networks of anot
 ```bash
 cargo build --release --bin rip-netcheck                                        # 512 neurons
 cargo build --release --bin rip-netcheck --features hidden256 --target-dir target/h256   # 256
+cargo build --release --bin rip-netcheck --features queen-buckets --target-dir target/qb  # 12 buckets
 rip-netcheck eval --data <test set> --net <run>/quantised.bin [--net ...] \
     [--limit N] [--threads 12] [--nice 19] [--groups] [--json out.json]
 ```

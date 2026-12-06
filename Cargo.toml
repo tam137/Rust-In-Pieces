@@ -29,6 +29,11 @@ nnue-prof = []
 # Embeds `eval_models/quantised256.bin` (name in `quantised256.name`, both untracked); for comparison
 # builds only. Off by default: the release binary has 512 neurons and `eval_models/quantised.bin`.
 hidden256 = []
+# Roadmap 9.2: twelve output buckets instead of eight - the buckets of 10-25 pieces split by queens on
+# the board (any queen of either side), buckets 8-11. Embeds `eval_models/quantised_qb.bin` (name in
+# `quantised_qb.name`, both untracked); for comparison builds of networks trained with the trainer's
+# feature of the same name. Off by default. Not combinable with `hidden256`.
+queen-buckets = []
 
 [build-dependencies]
 # Compiles the vendored Fathom tablebase prober (third_party/fathom, MIT).

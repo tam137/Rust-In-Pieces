@@ -19,6 +19,9 @@ bullet = { git = "https://github.com/jw1912/bullet", rev = "4e9317ffb07ee01b3ae5
 hip = ["bullet/hip"]
 # `cpu`: no GPU needed; for the unit tests and tiny smoke runs only.
 cpu = ["bullet/cpu"]
+# Roadmap 9.2: twelve output buckets, buckets 2-5 (10-25 pieces) split by queens on the board
+# (`output_bucket`); the engine's feature of the same name loads these networks.
+queen-buckets = []
 
 [[bin]]
 name = "suprah-nnue-trainer"

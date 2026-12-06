@@ -23,8 +23,32 @@ pub const BUCKET_LAYOUT: [usize; 32] = [
 /// Number of distinct king buckets in [`BUCKET_LAYOUT`].
 pub const INPUT_BUCKETS: usize = 10;
 
-/// Output buckets by piece count, `(pieces - 2) / 4`.
-pub const OUTPUT_BUCKETS: usize = 8;
+/// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the feature `queen-buckets`
+/// (roadmap 9.2), see [`output_bucket`]. Must match `src/nnue_service.rs`.
+pub const OUTPUT_BUCKETS: usize = if cfg!(feature = "queen-buckets") { 12 } else { 8 };
+
+/// The output bucket of a position with `pieces` pieces (kings and pawns included) and, with the
+/// feature `queen-buckets`, whether a queen of either side is on the board: buckets 2-5 (10-25
+/// pieces, the only ones where both halves hold at least 2 % of the training data) move to 8-11
+/// with a queen. Identical to the engine's `nnue_service::output_bucket`; both are checked against
+/// `output_bucket_fens.txt`.
+pub const fn output_bucket(pieces: u32, queens: bool) -> usize {
+    let by_count = (pieces.saturating_sub(2) / 4) as usize;
+    let by_count = if by_count < 8 { by_count } else { 7 };
+    if cfg!(feature = "queen-buckets") && queens && by_count >= 2 && by_count <= 5 {
+        8 + by_count - 2
+    } else {
+        by_count
+    }
+}
+
+/// [`output_bucket`] of a bullet `ChessBoard` record: occupancy and its 4-bit pieces in
+/// occupancy order (colour << 3 | type, type 4 = queen, for both colours).
+pub fn record_bucket(occ: u64, pcs: &[u8; 16]) -> usize {
+    let pieces = occ.count_ones();
+    let queens = (0..pieces as usize).any(|i| (pcs[i / 2] >> (4 * (i & 1))) & 0b111 == 4);
+    output_bucket(pieces, queens)
+}
 
 /// Quantisation of the feature transformer (weights and biases).
 pub const QA: i16 = 255;
@@ -387,10 +411,16 @@ mod tests {
         assert_eq!(bucket_count(&BUCKET_LAYOUT), INPUT_BUCKETS);
     }
 
+    /// File size of a 256-neuron network: 8 buckets (every release up to v0.55.0-NNUE), or 12 with
+    /// `queen-buckets`.
+    const SIZE_256: usize = if cfg!(feature = "queen-buckets") { 3_945_024 } else { 3_940_928 };
+
     #[test]
     fn quantised_size_of_the_current_network() {
-        // Size of the network the engine embeds today (`eval_models/quantised.bin`).
-        assert_eq!(expected_quantised_bytes(256), 3_940_928);
+        assert_eq!(expected_quantised_bytes(256), SIZE_256);
+        // 512 neurons: the engine's `quantised.bin`, or the 12-bucket `quantised_qb.bin`.
+        let size_512 = if cfg!(feature = "queen-buckets") { 7_889_984 } else { 7_881_792 };
+        assert_eq!(expected_quantised_bytes(512), size_512);
     }
 
     #[test]
@@ -551,9 +581,9 @@ mod tests {
 
     #[test]
     fn the_hidden_size_follows_from_the_file_size() {
-        assert_eq!(hidden_size_of(3_940_928), Some(256));
+        assert_eq!(hidden_size_of(SIZE_256), Some(256));
         assert_eq!(hidden_size_of(expected_quantised_bytes(512)), Some(512));
-        assert_eq!(hidden_size_of(3_940_928 + 64), None);
+        assert_eq!(hidden_size_of(SIZE_256 + 64), None);
     }
 
     #[test]

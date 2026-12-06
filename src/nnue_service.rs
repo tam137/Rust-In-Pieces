@@ -10,7 +10,35 @@ pub const NNUE_INPUT_SIZE: usize = 768;   // 64 squares * 6 piece types * 2 colo
 /// `hidden256` (the width of every release before; for comparison builds).
 pub const NNUE_HIDDEN_SIZE: usize = if cfg!(feature = "hidden256") { 256 } else { 512 };
 pub const NNUE_INPUT_BUCKETS: usize = 10; // King position buckets
-pub const NNUE_OUTPUT_BUCKETS: usize = 8; // Output buckets
+/// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the Cargo feature `queen-buckets`,
+/// which moves the positions of buckets 2-5 (10-25 pieces) with a queen on the board to 8-11
+/// (roadmap 9.2; boundaries from the census of 9.1). See [`output_bucket`].
+pub const NNUE_OUTPUT_BUCKETS: usize = if cfg!(feature = "queen-buckets") { 12 } else { 8 };
+/// Buckets by piece count alone; the first split one and the first of the queen buckets.
+const PIECE_COUNT_BUCKETS: usize = 8;
+const FIRST_QUEEN_SPLIT_BUCKET: usize = 2;
+const LAST_QUEEN_SPLIT_BUCKET: usize = 5;
+
+#[cfg(all(feature = "hidden256", feature = "queen-buckets"))]
+compile_error!("the features hidden256 and queen-buckets cannot be combined");
+
+/// The output bucket of a position with `pieces` pieces (kings and pawns included) and, with the
+/// feature `queen-buckets`, whether a queen of either side is on the board. The trainer has the
+/// same function; `nnue_training/output_bucket_fens.txt` holds the buckets both must give.
+#[inline(always)]
+pub const fn output_bucket(pieces: u32, queens: bool) -> usize {
+    let by_count = (pieces.saturating_sub(2) / 4) as usize;
+    let by_count = if by_count < PIECE_COUNT_BUCKETS { by_count } else { PIECE_COUNT_BUCKETS - 1 };
+    if cfg!(feature = "queen-buckets")
+        && queens
+        && by_count >= FIRST_QUEEN_SPLIT_BUCKET
+        && by_count <= LAST_QUEEN_SPLIT_BUCKET
+    {
+        PIECE_COUNT_BUCKETS + by_count - FIRST_QUEEN_SPLIT_BUCKET
+    } else {
+        by_count
+    }
+}
 
 pub const NNUE_QA: i32 = 255;
 pub const NNUE_QB: i32 = 64;
@@ -81,7 +109,9 @@ pub struct NNUENetwork {
 impl NNUENetwork {
     #[cfg(feature = "hidden256")]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised256.bin");
-    #[cfg(not(feature = "hidden256"))]
+    #[cfg(feature = "queen-buckets")]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_qb.bin");
+    #[cfg(not(any(feature = "hidden256", feature = "queen-buckets")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised.bin");
 
     pub fn new_empty() -> Self {
@@ -175,7 +205,9 @@ pub const DEFAULT_MODEL_PATH: &str = "eval_models/quantised.bin";
 /// Training-run name of the embedded network, kept next to it in `eval_models/quantised.name`.
 #[cfg(feature = "hidden256")]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised256.name");
-#[cfg(not(feature = "hidden256"))]
+#[cfg(feature = "queen-buckets")]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_qb.name");
+#[cfg(not(any(feature = "hidden256", feature = "queen-buckets")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised.name");
 
 /// True when `model_path` selects the embedded network rather than a file.
@@ -506,9 +538,8 @@ impl NNUEService {
     }
 
     pub fn get_output_bucket(board: &Board) -> usize {
-        let piece_count = board.occupied.count_ones();
-        let bucket = (piece_count as i32 - 2) / 4;
-        bucket.clamp(0, (NNUE_OUTPUT_BUCKETS - 1) as i32) as usize
+        let queens = board.bitboards[WHITE_QUEEN] | board.bitboards[BLACK_QUEEN];
+        output_bucket(board.occupied.count_ones(), queens != 0)
     }
 
     /// `sum(clamp(v)^2 * w)`, taken as `(clamp(v) * w) * clamp(v)`: the first product in 16 bits,
@@ -952,7 +983,13 @@ mod tests {
 
     /// The file of the embedded network, for the tests that load it from disk.
     const EMBEDDED_NET_FILE: &str =
-        if cfg!(feature = "hidden256") { "eval_models/quantised256.bin" } else { "eval_models/quantised.bin" };
+        if cfg!(feature = "hidden256") {
+            "eval_models/quantised256.bin"
+        } else if cfg!(feature = "queen-buckets") {
+            "eval_models/quantised_qb.bin"
+        } else {
+            "eval_models/quantised.bin"
+        };
 
     #[test]
     fn test_nnue_model_loading_and_evaluation() {
@@ -1250,11 +1287,31 @@ mod tests {
 
     /// The output bucket from the occupancy equals the one from the twelve piece bitboards, after
     /// every move of random games, captures and promotions included.
+    /// Roadmap 9.2: the engine gives every position of the list shared with the trainer
+    /// (`nnue_training/output_bucket_fens.txt`) the bucket the list names for this build - column 2
+    /// with 8 buckets, column 3 with `queen-buckets`. The trainer's test reads the same list.
+    #[test]
+    fn the_output_buckets_match_the_list_shared_with_the_trainer() {
+        let text = include_str!("../nnue_training/output_bucket_fens.txt");
+        let column = if cfg!(feature = "queen-buckets") { 2 } else { 1 };
+        let mut checked = 0;
+        for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let board = FenService.set_fen(fields[0]);
+            let expected: usize = fields[column].parse().unwrap();
+            assert_eq!(NNUEService::get_output_bucket(&board), expected, "{line}");
+            checked += 1;
+        }
+        assert!(checked >= 60, "only {checked} positions");
+    }
+
     #[test]
     fn the_output_bucket_counts_every_piece_on_the_board() {
         let reference = |board: &Board| {
             let count: i32 = board.bitboards.iter().map(|bb| bb.count_ones() as i32).sum();
-            ((count - 2) / 4).clamp(0, NNUE_OUTPUT_BUCKETS as i32 - 1) as usize
+            let by_count = ((count - 2) / 4).clamp(0, 7) as usize;
+            let queens = board.bitboards.iter().enumerate().any(|(i, bb)| i % 6 == 4 && *bb != 0);
+            if cfg!(feature = "queen-buckets") && queens && (2..=5).contains(&by_count) { by_count + 6 } else { by_count }
         };
         let mut checked = 0;
         for mut board in crate::eval_service::tests::random_positions(16, 120, 0x5EED_0B0C) {
