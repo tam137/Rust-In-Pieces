@@ -6,10 +6,11 @@
 /// Piece-square inputs per king bucket: 64 squares x 6 piece types x 2 colours.
 pub const INPUT_SIZE: usize = 768;
 
-/// King buckets on the half board (files a-d, rank 1 first); the board is mirrored when the
-/// king stands on files e-h. Must match `src/nnue_service.rs`.
+/// The 10 king buckets of every network so far, on the half board (files a-d, rank 1 first); the
+/// board is mirrored when the king stands on files e-h. Must match `src/nnue_service.rs` and
+/// `king_buckets.txt` (row `current`).
 #[rustfmt::skip]
-pub const BUCKET_LAYOUT: [usize; 32] = [
+pub const KING_LAYOUT_10: [usize; 32] = [
     0, 1, 2, 3,
     4, 4, 5, 5,
     6, 6, 6, 6,
@@ -20,8 +21,33 @@ pub const BUCKET_LAYOUT: [usize; 32] = [
     9, 9, 9, 9,
 ];
 
+/// Roadmap 9.7: 16 king buckets, each inside one bucket of [`KING_LAYOUT_10`] - rank 2 by file pair,
+/// ranks 3 and 4 by wing, rank 5 and rank 6 apart, ranks 7-8 by wing (row `k16` of
+/// `king_buckets.txt`; split chosen by the census of r9mix, smallest bucket 0.61 % of all kings).
+#[rustfmt::skip]
+pub const KING_LAYOUT_16: [usize; 32] = [
+     0,  1,  2,  3,
+     4,  5,  6,  7,
+     8,  8,  9,  9,
+    10, 10, 11, 11,
+    12, 12, 12, 12,
+    13, 13, 13, 13,
+    14, 14, 15, 15,
+    14, 14, 15, 15,
+];
+
+/// The king buckets this build trains: [`KING_LAYOUT_10`], or [`KING_LAYOUT_16`] with the feature
+/// `king-buckets-16`.
+#[cfg(not(feature = "king-buckets-16"))]
+pub const BUCKET_LAYOUT: [usize; 32] = KING_LAYOUT_10;
+#[cfg(feature = "king-buckets-16")]
+pub const BUCKET_LAYOUT: [usize; 32] = KING_LAYOUT_16;
+
 /// Number of distinct king buckets in [`BUCKET_LAYOUT`].
-pub const INPUT_BUCKETS: usize = 10;
+pub const INPUT_BUCKETS: usize = if cfg!(feature = "king-buckets-16") { 16 } else { 10 };
+
+#[cfg(all(feature = "king-buckets-16", feature = "queen-buckets"))]
+compile_error!("the features king-buckets-16 and queen-buckets cannot be combined yet");
 
 /// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the feature `queen-buckets`
 /// (roadmap 9.2), see [`output_bucket`]. Must match `src/nnue_service.rs`.
@@ -107,11 +133,38 @@ pub fn bucket_count(layout: &[usize]) -> usize {
 /// Size in bytes of `quantised.bin` for a given hidden size: i16 values
 /// `l0w l0b l1w l1b`, padded to [`FILE_ALIGNMENT`].
 pub fn expected_quantised_bytes(hidden: usize) -> usize {
-    let values = INPUT_BUCKETS * INPUT_SIZE * hidden // l0w (factoriser merged in)
+    quantised_bytes(hidden, INPUT_BUCKETS)
+}
+
+/// Size in bytes of a quantised network with `input_buckets` king buckets and this build's output
+/// buckets.
+pub fn quantised_bytes(hidden: usize, input_buckets: usize) -> usize {
+    let values = input_buckets * INPUT_SIZE * hidden // l0w (factoriser merged in)
         + hidden // l0b
         + OUTPUT_BUCKETS * 2 * hidden // l1w
         + OUTPUT_BUCKETS; // l1b
     (values * size_of::<i16>()).next_multiple_of(FILE_ALIGNMENT)
+}
+
+/// Roadmap 9.7: the 10-bucket network `bytes` as a 16-bucket one ([`KING_LAYOUT_16`]): every new
+/// king bucket gets the feature-transformer weights of the old bucket it lies in, everything after
+/// them (biases and output layer) is kept. A king square selects the same weights in both, so the
+/// 16-bucket network evaluates every position exactly as the original.
+pub fn expand_king_buckets(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let hidden = (1..=8192)
+        .find(|&h| quantised_bytes(h, 10) == bytes.len())
+        .ok_or_else(|| format!("{} bytes is no 10-king-bucket network size", bytes.len()))?;
+    let block = INPUT_SIZE * hidden * size_of::<i16>();
+    let tail = (hidden + OUTPUT_BUCKETS * 2 * hidden + OUTPUT_BUCKETS) * size_of::<i16>();
+    let mut out = Vec::with_capacity(quantised_bytes(hidden, 16));
+    for bucket in 0..16 {
+        let square = KING_LAYOUT_16.iter().position(|&b| b == bucket).expect("every bucket is used");
+        let parent = KING_LAYOUT_10[square];
+        out.extend_from_slice(&bytes[parent * block..(parent + 1) * block]);
+    }
+    out.extend_from_slice(&bytes[10 * block..10 * block + tail]);
+    out.resize(quantised_bytes(hidden, 16), 0);
+    Ok(out)
 }
 
 /// Everything one training run needs.
@@ -180,6 +233,8 @@ pub enum Command {
     Evaluate(EvalRequest),
     /// Widen a quantised network with zero neurons (`pad <in> <out> --to <N>`); no training.
     Pad(PadRequest),
+    /// Expand a 10-king-bucket network to 16 identical-evaluating buckets (`expand-kings <in> <out>`).
+    ExpandKings { input: String, output: String },
     /// Print the size of `quantised.bin` for a hidden size (`expected-size <N>`); no training.
     ExpectedSize(usize),
     Help,
@@ -256,6 +311,14 @@ pub fn format_reference_line(fen: &str, raw_output: f32, eval_scale: f32) -> Str
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         Some("pad") => return parse_pad(&args[1..]).map(Command::Pad),
+        Some("expand-kings") => {
+            return match &args[1..] {
+                [input, output] if !input.starts_with('-') && !output.starts_with('-') => {
+                    Ok(Command::ExpandKings { input: input.clone(), output: output.clone() })
+                }
+                _ => Err("usage: expand-kings <input 10-bucket quantised.bin> <output>".to_string()),
+            };
+        }
         Some("expected-size") => {
             return match &args[1..] {
                 [hidden] => match number::<usize>("expected-size", hidden)? {
@@ -392,6 +455,8 @@ Suprah NNUE trainer (bullet)
 Usage: suprah-nnue-trainer --data <FILE> --superbatches <N> [OPTIONS]
        suprah-nnue-trainer pad <IN> <OUT> --to <N>   Widen a quantised network with zero neurons
                                                       (evaluates exactly as IN; no training)
+       suprah-nnue-trainer expand-kings <IN> <OUT>  Expand a 10-king-bucket network to the 16 buckets
+                                                      of 9.7 (evaluates exactly as IN; no training)
        suprah-nnue-trainer expected-size <N>         Print the size of quantised.bin for N neurons
 
 Options:
@@ -433,13 +498,72 @@ mod tests {
     }
 
     #[test]
-    fn layout_has_ten_buckets() {
+    fn layout_has_its_bucket_count() {
         assert_eq!(bucket_count(&BUCKET_LAYOUT), INPUT_BUCKETS);
+        assert_eq!(bucket_count(&KING_LAYOUT_10), 10);
+        assert_eq!(bucket_count(&KING_LAYOUT_16), 16);
+    }
+
+    /// Roadmap 9.7: both layouts equal the list shared with the engine (`king_buckets.txt`).
+    #[test]
+    fn king_layouts_match_the_list_shared_with_the_engine() {
+        let text = include_str!("../king_buckets.txt");
+        let row = |name: &str| -> Vec<usize> {
+            let line = text.lines().find(|l| l.starts_with(&format!("{name} |"))).expect(name);
+            line.split('|').nth(1).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect()
+        };
+        assert_eq!(row("current"), KING_LAYOUT_10.to_vec());
+        assert_eq!(row("k16"), KING_LAYOUT_16.to_vec());
+    }
+
+    /// Every 16-layout bucket lies inside exactly one 10-layout bucket, and all 16 are used.
+    #[test]
+    fn the_16_king_buckets_refine_the_10() {
+        for bucket in 0..16 {
+            let parents: std::collections::BTreeSet<usize> =
+                (0..32).filter(|&sq| KING_LAYOUT_16[sq] == bucket).map(|sq| KING_LAYOUT_10[sq]).collect();
+            assert_eq!(parents.len(), 1, "bucket {bucket} spans {parents:?}");
+        }
+    }
+
+    #[test]
+    fn expanding_the_king_buckets_copies_each_parent_bucket() {
+        let hidden = 32;
+        let values = quantised_bytes(hidden, 10) / 2;
+        let original: Vec<u8> = (0..values).flat_map(|i| ((i % 30_000) as i16 + 1).to_le_bytes()).collect();
+        let expanded = expand_king_buckets(&original).unwrap();
+        assert_eq!(expanded.len(), quantised_bytes(hidden, 16));
+        let block = INPUT_SIZE * hidden;
+        for square in 0..32 {
+            let (new, old) = (KING_LAYOUT_16[square], KING_LAYOUT_10[square]);
+            for i in [0, 1, block / 2, block - 1] {
+                assert_eq!(i16_at(&expanded, new * block + i), i16_at(&original, old * block + i), "square {square}");
+            }
+        }
+        let tail = hidden + OUTPUT_BUCKETS * 2 * hidden + OUTPUT_BUCKETS;
+        for i in 0..tail {
+            assert_eq!(i16_at(&expanded, 16 * block + i), i16_at(&original, 10 * block + i), "tail {i}");
+        }
+        assert!(expanded[2 * (16 * block + tail)..].iter().all(|&b| b == 0), "file padding");
+        assert!(expand_king_buckets(&[0u8; 100]).is_err());
+    }
+
+    #[test]
+    fn expand_kings_is_parsed() {
+        assert_eq!(
+            parse_args(&args(&["expand-kings", "a.bin", "b.bin"])),
+            Ok(Command::ExpandKings { input: "a.bin".into(), output: "b.bin".into() })
+        );
+        for bad in [&["expand-kings", "a.bin"][..], &["expand-kings", "a.bin", "b.bin", "c.bin"], &["expand-kings", "a.bin", "--x"]] {
+            assert!(parse_args(&args(bad)).is_err(), "accepted {bad:?}");
+        }
     }
 
     /// File size of a 256-neuron network: 8 buckets (every release up to v0.55.0-NNUE), or 12 with
     /// `queen-buckets`.
-    const SIZE_256: usize = if cfg!(feature = "endgame-buckets") {
+    const SIZE_256: usize = if cfg!(feature = "king-buckets-16") {
+        6_300_224
+    } else if cfg!(feature = "endgame-buckets") {
         3_949_120
     } else if cfg!(feature = "queen-buckets") {
         3_945_024
@@ -451,7 +575,9 @@ mod tests {
     fn quantised_size_of_the_current_network() {
         assert_eq!(expected_quantised_bytes(256), SIZE_256);
         // 512 neurons: the engine's `quantised.bin`, or the 12-bucket `quantised_qb.bin`.
-        let size_512 = if cfg!(feature = "endgame-buckets") {
+        let size_512 = if cfg!(feature = "king-buckets-16") {
+            12_600_384
+        } else if cfg!(feature = "endgame-buckets") {
             7_898_176
         } else if cfg!(feature = "queen-buckets") {
             7_889_984

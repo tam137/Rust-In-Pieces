@@ -38,6 +38,11 @@ queen-buckets = []
 # type (rooks and minor pieces stay 1, rooks only 12, minor pieces only 13, pawns only 14, any queen 15).
 # Embeds `eval_models/quantised_eb.bin` (name in `quantised_eb.name`, both untracked).
 endgame-buckets = ["queen-buckets"]
+# Roadmap 9.7: 16 king buckets instead of 10, each inside one of the 10 (`nnue_training/king_buckets.txt`).
+# Embeds `eval_models/quantised_kb.bin` (name in `quantised_kb.name`, both untracked); for comparison
+# builds of networks trained with the trainer's feature of the same name. Off by default. Not combinable
+# with `hidden256` or `queen-buckets` yet.
+king-buckets-16 = []
 
 [build-dependencies]
 # Compiles the vendored Fathom tablebase prober (third_party/fathom, MIT).

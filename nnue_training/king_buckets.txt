@@ -1,0 +1,7 @@
+# King bucket parity list (roadmap 9.7): layout | 32 buckets on the half board, rank 1 first, files a-d
+# (a1 b1 c1 d1 a2 ... d8); the board is mirrored when the own king stands on files e-h.
+# current: the 10 buckets of every network so far. k16: 16 buckets (Cargo feature king-buckets-16),
+# each one inside one bucket of current, so a 10-bucket network expands into an identical 16-bucket one.
+# Read by the engine's and the trainer's tests; both must use these tables.
+current | 0 1 2 3 4 4 5 5 6 6 6 6 7 7 7 7 8 8 8 8 8 8 8 8 9 9 9 9 9 9 9 9
+k16 | 0 1 2 3 4 5 6 7 8 8 9 9 10 10 11 11 12 12 12 12 13 13 13 13 14 14 15 15 14 14 15 15

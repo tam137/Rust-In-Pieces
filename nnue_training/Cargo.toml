@@ -24,6 +24,9 @@ cpu = ["bullet/cpu"]
 queen-buckets = []
 # Roadmap 9.2b, on top of `queen-buckets`: 16 output buckets, bucket 1 (6-9 pieces) split by material type.
 endgame-buckets = ["queen-buckets"]
+# Roadmap 9.7: 16 king buckets instead of 10 (`KING_LAYOUT_16`), each inside one of the 10; the engine's
+# feature of the same name loads these networks. Not combinable with `queen-buckets` yet.
+king-buckets-16 = []
 
 [[bin]]
 name = "suprah-nnue-trainer"

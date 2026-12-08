@@ -9,7 +9,9 @@ pub const NNUE_INPUT_SIZE: usize = 768;   // 64 squares * 6 piece types * 2 colo
 /// Hidden layer neurons per perspective: 512 since v0.60.0-NNUE, or 256 with the Cargo feature
 /// `hidden256` (the width of every release before; for comparison builds).
 pub const NNUE_HIDDEN_SIZE: usize = if cfg!(feature = "hidden256") { 256 } else { 512 };
-pub const NNUE_INPUT_BUCKETS: usize = 10; // King position buckets
+/// King position buckets: 10, or 16 with the Cargo feature `king-buckets-16` (roadmap 9.7), each of
+/// them inside one of the 10. See [`NNUE_INPUT_BUCKET_MAP`].
+pub const NNUE_INPUT_BUCKETS: usize = if cfg!(feature = "king-buckets-16") { 16 } else { 10 };
 /// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the Cargo feature `queen-buckets`,
 /// which moves the positions of buckets 2-5 (10-25 pieces) with a queen on the board to 8-11
 /// (roadmap 9.2; boundaries from the census of 9.1). See [`output_bucket`].
@@ -29,6 +31,8 @@ const LAST_QUEEN_SPLIT_BUCKET: usize = 5;
 
 #[cfg(all(feature = "hidden256", feature = "queen-buckets"))]
 compile_error!("the features hidden256 and queen-buckets cannot be combined");
+#[cfg(all(feature = "king-buckets-16", any(feature = "hidden256", feature = "queen-buckets")))]
+compile_error!("the feature king-buckets-16 cannot be combined with hidden256 or queen-buckets yet");
 
 /// The bucket 1 (6-9 pieces) is split into by `endgame-buckets`, by material type.
 const ENDGAME_SPLIT_BUCKET: usize = 1;
@@ -86,6 +90,7 @@ const _: () = assert!(
     "one chunk of the SCReLU dot product must fit 32 bits"
 );
 
+#[cfg(not(feature = "king-buckets-16"))]
 const NNUE_INPUT_BUCKET_MAP: [usize; 64] = [
     0, 1, 2, 3, 3, 2, 1, 0,  // Rank 1
     4, 4, 5, 5, 5, 5, 4, 4,  // Rank 2
@@ -95,6 +100,19 @@ const NNUE_INPUT_BUCKET_MAP: [usize; 64] = [
     8, 8, 8, 8, 8, 8, 8, 8,  // Rank 6
     9, 9, 9, 9, 9, 9, 9, 9,  // Rank 7
     9, 9, 9, 9, 9, 9, 9, 9,  // Rank 8
+];
+/// Roadmap 9.7: rank 2 by file pair, ranks 3 and 4 by wing, ranks 5 and 6 apart, ranks 7-8 by wing;
+/// every bucket lies inside one of the 10 above (`nnue_training/king_buckets.txt`, row `k16`).
+#[cfg(feature = "king-buckets-16")]
+const NNUE_INPUT_BUCKET_MAP: [usize; 64] = [
+     0,  1,  2,  3,  3,  2,  1,  0,  // Rank 1
+     4,  5,  6,  7,  7,  6,  5,  4,  // Rank 2
+     8,  8,  9,  9,  9,  9,  8,  8,  // Rank 3
+    10, 10, 11, 11, 11, 11, 10, 10,  // Rank 4
+    12, 12, 12, 12, 12, 12, 12, 12,  // Rank 5
+    13, 13, 13, 13, 13, 13, 13, 13,  // Rank 6
+    14, 14, 15, 15, 15, 15, 14, 14,  // Rank 7
+    14, 14, 15, 15, 15, 15, 14, 14,  // Rank 8
 ];
 
 /// `T` on a 64-byte boundary. Every row of the network is `2 * NNUE_HIDDEN_SIZE` bytes, a multiple
@@ -142,7 +160,9 @@ impl NNUENetwork {
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_qb.bin");
     #[cfg(feature = "endgame-buckets")]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_eb.bin");
-    #[cfg(not(any(feature = "hidden256", feature = "queen-buckets")))]
+    #[cfg(feature = "king-buckets-16")]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_kb.bin");
+    #[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised.bin");
 
     pub fn new_empty() -> Self {
@@ -240,7 +260,9 @@ const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised256.name")
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_qb.name");
 #[cfg(feature = "endgame-buckets")]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_eb.name");
-#[cfg(not(any(feature = "hidden256", feature = "queen-buckets")))]
+#[cfg(feature = "king-buckets-16")]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_kb.name");
+#[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised.name");
 
 /// True when `model_path` selects the embedded network rather than a file.
@@ -1023,6 +1045,8 @@ mod tests {
     const EMBEDDED_NET_FILE: &str =
         if cfg!(feature = "hidden256") {
             "eval_models/quantised256.bin"
+        } else if cfg!(feature = "king-buckets-16") {
+            "eval_models/quantised_kb.bin"
         } else if cfg!(feature = "endgame-buckets") {
             "eval_models/quantised_eb.bin"
         } else if cfg!(feature = "queen-buckets") {
@@ -1311,6 +1335,23 @@ mod tests {
                 assert_eq!(cached, full, "{fen_str}, perspective {perspective}");
             }
         }
+    }
+
+    /// Roadmap 9.7: the king bucket table of this build equals the half-board list shared with the
+    /// trainer (`nnue_training/king_buckets.txt`, row `current` or `k16`), mirrored to files e-h.
+    #[test]
+    fn the_king_buckets_match_the_list_shared_with_the_trainer() {
+        let name = if cfg!(feature = "king-buckets-16") { "k16 |" } else { "current |" };
+        let text = include_str!("../nnue_training/king_buckets.txt");
+        let line = text.lines().find(|l| l.starts_with(name)).expect(name);
+        let half: Vec<usize> = line.split('|').nth(1).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+        assert_eq!(half.len(), 32);
+        for sq in 0..64 {
+            let file = sq % 8;
+            let expected = half[(sq / 8) * 4 + if file < 4 { file } else { 7 - file }];
+            assert_eq!(NNUE_INPUT_BUCKET_MAP[sq], expected, "square {sq}");
+        }
+        assert_eq!(NNUE_INPUT_BUCKET_MAP.iter().max().unwrap() + 1, NNUE_INPUT_BUCKETS);
     }
 
     /// The piece table returns what the `% 10` decoding returned for every piece code on the board.

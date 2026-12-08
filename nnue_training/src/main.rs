@@ -101,6 +101,23 @@ fn main() {
             pad(&request);
             return;
         }
+        Ok(Command::ExpandKings { input, output }) => {
+            let result = std::fs::read(&input)
+                .map_err(|e| format!("cannot read {input}: {e}"))
+                .and_then(|bytes| suprah_nnue_trainer::expand_king_buckets(&bytes))
+                .and_then(|expanded| {
+                    std::fs::write(&output, &expanded).map_err(|e| format!("cannot write {output}: {e}"))?;
+                    Ok(expanded.len())
+                });
+            match result {
+                Ok(len) => println!("expanded {input} to 16 king buckets: {output} ({len} bytes)"),
+                Err(e) => {
+                    eprintln!("expand-kings: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Ok(Command::ExpectedSize(hidden)) => {
             println!("{}", expected_quantised_bytes(hidden));
             return;
