@@ -366,7 +366,8 @@ $EDITOR rip-datagen.toml                     # source, data_dir, threads, games,
   `book_random_plies_min`-`book_random_plies_max` random-phase plies; the opening is never recorded.
   Use books that are not the source of the measurement openings.
 - `DATAGEN_VERSION` (`src/datagen/mod.rs`) is raised whenever the same configuration and seed give
-  different data; every log and manifest names it. The text files go through `bullet-utils
+  different data; every log and manifest names it. A new embedded net always raises the minor version
+  (1.3.0: net `r9mixh512w02` of v0.62.0-NNUE). The text files go through `bullet-utils
   convert --from text`, `interleave` and `shuffle` before training (`scripts/build_set.sh`).
 
 ## 10. Provenance

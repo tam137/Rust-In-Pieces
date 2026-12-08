@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
+## [Unreleased]
+
+- **`rip-datagen` 1.3.0:** scores with the net of v0.62.0-NNUE (`r9mixh512w02`); generator unchanged
+  otherwise. A new embedded net now always raises the generator's minor version.
+
 ## [V0.62.0-NNUE] - 2026-12-08
 
 - **Net `r9mixh512w02`**: same width (2×512), WDL 0.2 and 8 output buckets as `r6r5mix2gh512w02`
