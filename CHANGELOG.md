@@ -18,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Offline on the held-out test set (`rip-netcheck`, 2 million positions): WDL-0.5 error 30.83 against 31.05
   for v0.61.0's net.
 - Release build tree-identical to the measured candidate (4/4 positions at depth 13).
+- Windows (MSVC) builds compile the Syzygy prober in C11 mode with MSVC's atomics switch, and with the
+  software popcount on the baseline x86-64 target.
 - New since v0.61.0-NNUE (search unchanged without tables):
 - **`rip-netcheck`**: offline evaluation of NNUE nets on a held-out test set, deduplicated against the
   training sets; results go into the net manifests.
