@@ -6,8 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
-## [Unreleased]
+## [V0.62.0-NNUE] - 2026-12-08
 
+- **Net `r9mixh512w02`**: same width (2×512), WDL 0.2 and 8 output buckets as `r6r5mix2gh512w02`
+  (v0.61.0-NNUE), trained for 240 superbatches on **2.52 billion positions**: the 2.13 billion of v0.61.0 plus
+  0.38 billion new self-play positions scored by v0.60.x/v0.61.0 (`rip-datagen`, 1000 nodes). The engine
+  names it as `info string NNUE net r9mixh512w02`.
+- **Against v0.61.0-NNUE: SPRT [0, 5] H1 after 7,323 games at 1s + 150ms, +6.7 Elo, paired 95% [+1.5, +11.9];
+  control at 10s + 1s: +8.7 Elo, [-3.8, +21.2]** over 1,000 games, no time losses. Smoke gauntlet at
+  1s + 100ms: 52.5% against v0.61.0-NNUE, 54.0% against v0.60.0-NNUE (100 games each).
+- Offline on the held-out test set (`rip-netcheck`, 2 million positions): WDL-0.5 error 30.83 against 31.05
+  for v0.61.0's net.
+- Release build tree-identical to the measured candidate (4/4 positions at depth 13).
+- New since v0.61.0-NNUE (search unchanged without tables):
+- **`rip-netcheck`**: offline evaluation of NNUE nets on a held-out test set, deduplicated against the
+  training sets; results go into the net manifests.
 - **`rip-datagen` 1.1.0: hard node limit per move.** `nodes` stays a soft limit (iterative deepening stops
   after the iteration that reaches it); the new key `hard_nodes` (default `0` = 32 times `nodes`) stops an
   iteration still running at that many visited positions through the search's existing node limit
