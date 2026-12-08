@@ -15,8 +15,12 @@ With --endgame the positions of 2-9 pieces (output buckets 0-1) are classified b
 instead (roadmap 9.2b): pawn ending, rook ending (rooks and pawns), minor pieces only (and pawns),
 rook and minor pieces, and any queen on the board.
 
+With --king the own king's square of both perspectives is counted on the half board (files e-h
+mirrored to d-a, as the king buckets of trainer and engine), and the shares of the current ten king
+buckets and of the 16-bucket candidates of roadmap 9.7 are reported.
+
 Usage:
-  bucket_census.py <set.data> [--blocks 200] [--block-size 100000] [--json out.json] [--endgame]
+  bucket_census.py <set.data> [--blocks 200] [--block-size 100000] [--json out.json] [--endgame | --king]
 """
 import argparse
 import json
@@ -81,6 +85,66 @@ def endgame_class(record):
     else:
         cls = "pawns"
     return pieces, cls
+
+
+# King buckets on the half board, index rank * 4 + file (a-d, files e-h mirrored), as
+# `BUCKET_LAYOUT` of the trainer. The candidates only split current buckets (roadmap 9.7).
+KING_LAYOUTS = {
+    "current": [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+                8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9],
+    "k16_wing": [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+                 12, 12, 13, 13, 12, 12, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15],
+    "k16_rank": [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+                 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15],
+}
+
+
+def half_board(sq):
+    """Half-board index of a square in its own side's view (a1 = 0): files e-h mirrored."""
+    rank, file = divmod(sq, 8)
+    return rank * 4 + (file if file < 4 else 7 - file)
+
+
+def king_counts(records, counts=None):
+    """Counts per half-board square of both kings; bytes 27/28 hold `ksq` and `opp_ksq`, each in
+    its own side's view."""
+    counts = {} if counts is None else counts
+    for rec in records:
+        for sq in (rec[27], rec[28]):
+            hb = half_board(sq)
+            counts[hb] = counts.get(hb, 0) + 1
+    return counts
+
+
+def king_census(path, blocks, block_size):
+    total_records = os.path.getsize(path) // RECORD
+    if blocks * block_size >= total_records:
+        starts, block_size = [0], total_records
+    else:
+        step = total_records // blocks
+        starts = [i * step for i in range(blocks)]
+    counts = {}
+    with open(path, "rb") as f:
+        for start in starts:
+            f.seek(start * RECORD)
+            data = f.read(block_size * RECORD)
+            king_counts((data[o:o + RECORD] for o in range(0, len(data) - RECORD + 1, RECORD)), counts)
+    return total_records, counts
+
+
+def king_report(counts):
+    n = sum(counts.values())
+    lines = [f"king squares counted: {n} (two per position)", "",
+             "half board, % of all kings (files a-d, e-h mirrored)", "rank      a      b      c      d"]
+    for rank in range(7, -1, -1):
+        lines.append(f"{rank + 1:>4} " + " ".join(f"{100 * counts.get(rank * 4 + f, 0) / n:6.2f}" for f in range(4)))
+    for name, layout in KING_LAYOUTS.items():
+        shares = [0.0] * (max(layout) + 1)
+        for hb, c in counts.items():
+            shares[layout[hb]] += 100 * c / n
+        lines += ["", f"{name}: {len(shares)} buckets, smallest {min(shares):.3f} %",
+                  "  " + " ".join(f"{b}:{v:.2f}" for b, v in enumerate(shares))]
+    return "\n".join(lines)
 
 
 def bucket(pieces):
@@ -173,7 +237,17 @@ def main(argv=None):
     ap.add_argument("--block-size", type=int, default=100_000)
     ap.add_argument("--json")
     ap.add_argument("--endgame", action="store_true")
+    ap.add_argument("--king", action="store_true")
     args = ap.parse_args(argv)
+    if args.king:
+        total, counts = king_census(args.data, args.blocks, args.block_size)
+        print(f"set: {os.path.basename(args.data)}, {total} records")
+        print(king_report(counts))
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump({"set": os.path.basename(args.data), "records": total,
+                           "king_squares": {str(k): v for k, v in sorted(counts.items())}}, f, indent=1)
+        return 0
     if args.endgame:
         total, counts = census(args.data, args.blocks, args.block_size, endgame_class)
         sampled = min(total, args.blocks * args.block_size)

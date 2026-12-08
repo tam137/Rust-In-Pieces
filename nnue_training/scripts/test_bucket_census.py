@@ -94,5 +94,35 @@ class Census(unittest.TestCase):
             os.unlink(f.name)
 
 
+
+def king_record(ksq, opp_ksq):
+    """A record that only carries the two king squares (bytes 27 and 28), each in its own side's
+    view with a1 = 0, as bulletformat stores them (`ksq`, `opp_ksq`)."""
+    return bytes(24) + struct.pack("<hBBB", 0, 1, ksq, opp_ksq) + bytes(3)
+
+
+class KingCensus(unittest.TestCase):
+    def test_half_board_square_is_mirrored_to_files_a_to_d(self):
+        # e1 (4) mirrors to d1 = half-board index 3; h8 (63) to a8 = rank 7, file 0 -> 28.
+        self.assertEqual(bc.half_board(4), 3)
+        self.assertEqual(bc.half_board(3), 3)
+        self.assertEqual(bc.half_board(63), 28)
+        self.assertEqual(bc.half_board(0), 0)
+        self.assertEqual(bc.half_board(9), 5)
+
+    def test_both_kings_count_once_each(self):
+        counts = bc.king_counts([king_record(6, 2), king_record(4, 60)])
+        # g1 -> b1 (1), c1 (2), e1 -> d1 (3), e8 -> d8 (31)
+        self.assertEqual(counts, {1: 1, 2: 1, 3: 1, 31: 1})
+
+    def test_layouts_refine_the_current_ten_buckets(self):
+        for name, layout in bc.KING_LAYOUTS.items():
+            if name == "current":
+                continue
+            self.assertEqual(len(set(layout)), 16, name)
+            for b in set(layout):
+                parents = {bc.KING_LAYOUTS["current"][sq] for sq in range(32) if layout[sq] == b}
+                self.assertEqual(len(parents), 1, (name, b))
+
 if __name__ == "__main__":
     unittest.main()
