@@ -33,6 +33,19 @@ const LAST_QUEEN_SPLIT_BUCKET: usize = 5;
 compile_error!("the features hidden256 and queen-buckets cannot be combined");
 #[cfg(all(feature = "king-buckets-16", any(feature = "hidden256", feature = "queen-buckets")))]
 compile_error!("the feature king-buckets-16 cannot be combined with hidden256 or queen-buckets yet");
+#[cfg(all(feature = "layer-stack", any(feature = "hidden256", feature = "queen-buckets")))]
+compile_error!("the feature layer-stack cannot be combined with hidden256 or queen-buckets");
+
+/// Roadmap 9.5: with the Cargo feature `layer-stack` every output bucket has a stack of its own,
+/// `2 x NNUE_HIDDEN_SIZE -> NNUE_STACK_L1 -> SCReLU -> NNUE_STACK_L2 -> SCReLU -> 1`, instead of one
+/// output neuron. The first layer is integer like the output neuron it replaces, the rest is f32.
+pub const NNUE_LAYER_STACK: bool = cfg!(feature = "layer-stack");
+/// Neurons of the first stack layer, per output bucket (the trainer's `STACK_L1`).
+pub const NNUE_STACK_L1: usize = 16;
+/// Neurons of the second stack layer, per output bucket (the trainer's `STACK_L2`).
+pub const NNUE_STACK_L2: usize = 32;
+/// Integer rows of the output side: one per bucket, or one per first-layer neuron of every stack.
+pub const NNUE_OUTPUT_ROWS: usize = if NNUE_LAYER_STACK { NNUE_OUTPUT_BUCKETS * NNUE_STACK_L1 } else { NNUE_OUTPUT_BUCKETS };
 
 /// The bucket 1 (6-9 pieces) is split into by `endgame-buckets`, by material type.
 const ENDGAME_SPLIT_BUCKET: usize = 1;
@@ -142,14 +155,80 @@ fn zeroed_aligned_box<T: Copy>() -> Box<CacheAligned<T>> {
     unsafe { Box::<CacheAligned<T>>::new_zeroed().assume_init() }
 }
 
+/// The f32 part of one output bucket's stack (roadmap 9.5): the first layer's biases and the two
+/// layers after it, weights by output neuron.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStack {
+    pub l1_biases: [f32; NNUE_STACK_L1],
+    pub l2_weights: [[f32; NNUE_STACK_L1]; NNUE_STACK_L2],
+    pub l2_biases: [f32; NNUE_STACK_L2],
+    pub l3_weights: [f32; NNUE_STACK_L2],
+    pub l3_bias: f32,
+}
+
+impl LayerStack {
+    const ZERO: Self = Self {
+        l1_biases: [0.0; NNUE_STACK_L1],
+        l2_weights: [[0.0; NNUE_STACK_L1]; NNUE_STACK_L2],
+        l2_biases: [0.0; NNUE_STACK_L2],
+        l3_weights: [0.0; NNUE_STACK_L2],
+        l3_bias: 0.0,
+    };
+
+    /// Floats per stack in the file.
+    const FLOATS: usize = NNUE_STACK_L1 + NNUE_STACK_L2 * NNUE_STACK_L1 + NNUE_STACK_L2 + NNUE_STACK_L2 + 1;
+}
+
+/// The trainer's SCReLU on a float: `clamp(x, 0, 1)^2`.
+#[cfg(feature = "layer-stack")]
+#[inline(always)]
+fn screlu_f32(x: f32) -> f32 {
+    let clamped = x.clamp(0.0, 1.0);
+    clamped * clamped
+}
+
+/// The f32 tensors of all stacks as the trainer writes them, one tensor after the other over all
+/// buckets: `l1b` (`NNUE_STACK_L1` per bucket), `l2w` (`NNUE_STACK_L2` rows of `NNUE_STACK_L1`),
+/// `l2b`, `l3w`, `l3b`. A non-finite value is refused.
+fn read_layer_stacks(bytes: &[u8]) -> Result<Vec<LayerStack>, String> {
+    let mut floats = bytes.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b));
+    let mut next = || -> Result<f32, String> {
+        let value = floats.next().ok_or("Unexpected end of the layer stacks")?;
+        if value.is_finite() { Ok(value) } else { Err(format!("NNUE layer stack value {value} is not finite")) }
+    };
+    let mut stacks = vec![LayerStack::ZERO; NNUE_OUTPUT_BUCKETS];
+    for stack in stacks.iter_mut() {
+        for b in stack.l1_biases.iter_mut() { *b = next()?; }
+    }
+    for stack in stacks.iter_mut() {
+        for row in stack.l2_weights.iter_mut() {
+            for w in row.iter_mut() { *w = next()?; }
+        }
+    }
+    for stack in stacks.iter_mut() {
+        for b in stack.l2_biases.iter_mut() { *b = next()?; }
+    }
+    for stack in stacks.iter_mut() {
+        for w in stack.l3_weights.iter_mut() { *w = next()?; }
+    }
+    for stack in stacks.iter_mut() {
+        stack.l3_bias = next()?;
+    }
+    Ok(stacks)
+}
+
 #[derive(Clone)]
 pub struct NNUENetwork {
     pub ft_weights: Box<CacheAligned<[[[i16; NNUE_HIDDEN_SIZE]; NNUE_INPUT_SIZE]; NNUE_INPUT_BUCKETS]>>,
     pub ft_biases: Box<CacheAligned<[i16; NNUE_HIDDEN_SIZE]>>,
     /// Per output bucket, the side to move's half `[0]` and the other side's `[1]`; the file stores
-    /// them in that order, so this is the file's layout split at `NNUE_HIDDEN_SIZE`.
-    pub output_weights: Box<CacheAligned<[[[i16; NNUE_HIDDEN_SIZE]; 2]; NNUE_OUTPUT_BUCKETS]>>,
+    /// them in that order, so this is the file's layout split at `NNUE_HIDDEN_SIZE`. With
+    /// `layer-stack` one row per first-layer neuron, bucket `b`'s at `b * NNUE_STACK_L1 ..`.
+    pub output_weights: Box<CacheAligned<[[[i16; NNUE_HIDDEN_SIZE]; 2]; NNUE_OUTPUT_ROWS]>>,
+    /// Unused with `layer-stack`, whose biases are in [`Self::stacks`].
     pub output_biases: Box<[i16; NNUE_OUTPUT_BUCKETS]>,
+    /// With `layer-stack`, the floating-point rest of every bucket's stack; empty otherwise.
+    pub stacks: Vec<LayerStack>,
     pub loaded: bool,
 }
 
@@ -160,9 +239,13 @@ impl NNUENetwork {
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_qb.bin");
     #[cfg(feature = "endgame-buckets")]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_eb.bin");
-    #[cfg(feature = "king-buckets-16")]
+    #[cfg(all(feature = "king-buckets-16", not(feature = "layer-stack")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_kb.bin");
-    #[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16")))]
+    #[cfg(all(feature = "layer-stack", not(feature = "king-buckets-16")))]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_ls.bin");
+    #[cfg(all(feature = "layer-stack", feature = "king-buckets-16"))]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_kls.bin");
+    #[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16", feature = "layer-stack")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised.bin");
 
     pub fn new_empty() -> Self {
@@ -171,6 +254,7 @@ impl NNUENetwork {
             ft_biases: zeroed_aligned_box(),
             output_weights: zeroed_aligned_box(),
             output_biases: Box::new([0i16; NNUE_OUTPUT_BUCKETS]),
+            stacks: if NNUE_LAYER_STACK { vec![LayerStack::ZERO; NNUE_OUTPUT_BUCKETS] } else { Vec::new() },
             loaded: false,
         }
     }
@@ -180,10 +264,15 @@ impl NNUENetwork {
     }
 
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let output_bias_bytes = if NNUE_LAYER_STACK {
+            NNUE_OUTPUT_BUCKETS * LayerStack::FLOATS * 4
+        } else {
+            NNUE_OUTPUT_BUCKETS * 2
+        };
         let expected_data_size = NNUE_INPUT_BUCKETS * NNUE_INPUT_SIZE * NNUE_HIDDEN_SIZE * 2
             + NNUE_HIDDEN_SIZE * 2
-            + NNUE_OUTPUT_BUCKETS * 2 * NNUE_HIDDEN_SIZE * 2
-            + NNUE_OUTPUT_BUCKETS * 2;
+            + NNUE_OUTPUT_ROWS * 2 * NNUE_HIDDEN_SIZE * 2
+            + output_bias_bytes;
         // The trainer pads the file to a multiple of 64 bytes (`expected_quantised_bytes`).
         let expected_file_size = expected_data_size.next_multiple_of(64);
 
@@ -221,15 +310,19 @@ impl NNUENetwork {
         read_i16_slice(&mut net.ft_biases.0)
             .map_err(|e| format!("Failed to read feature transformer biases: {}", e))?;
 
-        for bucket in 0..NNUE_OUTPUT_BUCKETS {
+        for row in 0..NNUE_OUTPUT_ROWS {
             for half in 0..2 {
-                read_i16_slice(&mut net.output_weights[bucket][half])
-                    .map_err(|e| format!("Failed to read output weights for bucket {}: {}", bucket, e))?;
+                read_i16_slice(&mut net.output_weights[row][half])
+                    .map_err(|e| format!("Failed to read output weights of row {}: {}", row, e))?;
             }
         }
 
-        read_i16_slice(net.output_biases.as_mut_slice())
-            .map_err(|e| format!("Failed to read output biases: {}", e))?;
+        if NNUE_LAYER_STACK {
+            net.stacks = read_layer_stacks(&bytes[expected_data_size - output_bias_bytes..expected_data_size])?;
+        } else {
+            read_i16_slice(net.output_biases.as_mut_slice())
+                .map_err(|e| format!("Failed to read output biases: {}", e))?;
+        }
 
         if let Some(&w) = net.output_weights.iter().flatten().flatten().find(|w| w.unsigned_abs() > MAX_OUTPUT_WEIGHT) {
             return Err(format!(
@@ -260,9 +353,13 @@ const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised256.name")
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_qb.name");
 #[cfg(feature = "endgame-buckets")]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_eb.name");
-#[cfg(feature = "king-buckets-16")]
+#[cfg(all(feature = "king-buckets-16", not(feature = "layer-stack")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_kb.name");
-#[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16")))]
+#[cfg(all(feature = "layer-stack", not(feature = "king-buckets-16")))]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_ls.name");
+#[cfg(all(feature = "layer-stack", feature = "king-buckets-16"))]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_kls.name");
+#[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16", feature = "layer-stack")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised.name");
 
 /// True when `model_path` selects the embedded network rather than a file.
@@ -987,10 +1084,14 @@ impl NNUEService {
             (&acc.black, &acc.white)
         };
 
-        let [us_weights, them_weights] = &net.output_weights[output_bucket];
-
-        let final_eval = Self::output_layer(Self::screlu_dot(us_acc, us_weights),
-            Self::screlu_dot(them_acc, them_weights), net.output_biases[output_bucket]);
+        #[cfg(feature = "layer-stack")]
+        let final_eval = Self::stack_output(net, output_bucket, us_acc, them_acc);
+        #[cfg(not(feature = "layer-stack"))]
+        let final_eval = {
+            let [us_weights, them_weights] = &net.output_weights[output_bucket];
+            Self::output_layer(Self::screlu_dot(us_acc, us_weights),
+                Self::screlu_dot(them_acc, them_weights), net.output_biases[output_bucket])
+        };
 
         if board.white_to_move {
             final_eval
@@ -1016,7 +1117,7 @@ impl NNUEService {
     /// The 512-neuron network in 64 bits throughout, free of overflow for any weights the loader accepts
     /// (test `a_saturated_network_evaluates_to_the_clamp_bound_without_overflow`). The bound is
     /// symmetric so that the negation for Black cannot overflow either.
-    #[cfg(not(feature = "hidden256"))]
+    #[cfg(not(any(feature = "hidden256", feature = "layer-stack")))]
     #[inline(always)]
     fn output_layer(us: i64, them: i64, bias: i16) -> i16 {
         let mut output = us + them;
@@ -1024,6 +1125,36 @@ impl NNUEService {
         output += bias as i64;
         let eval = (output * NNUE_SCALE as i64) / (NNUE_QA * NNUE_QB) as i64;
         eval.clamp(-(i16::MAX as i64), i16::MAX as i64) as i16
+    }
+
+    /// Roadmap 9.5: the stack of `bucket`, in centipawns for the side to move. The first layer takes
+    /// the exact integer SCReLU dot products of the output neuron it replaces (`screlu_dot`, values at
+    /// `QA * QA * QB`), scaled to the trainer's floats; the rest follows the trainer in f32. The
+    /// result is truncated towards zero like the integer output layer and clamped symmetrically.
+    #[cfg(feature = "layer-stack")]
+    #[inline(always)]
+    fn stack_output(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> i16 {
+        const DOT_SCALE: f32 = 1.0 / (NNUE_QA * NNUE_QA * NNUE_QB) as f32;
+        let stack = &net.stacks[bucket];
+        let rows = &net.output_weights[bucket * NNUE_STACK_L1..(bucket + 1) * NNUE_STACK_L1];
+
+        let mut first = [0.0f32; NNUE_STACK_L1];
+        for (neuron, [us_weights, them_weights]) in rows.iter().enumerate() {
+            let dot = Self::screlu_dot(us, us_weights) + Self::screlu_dot(them, them_weights);
+            first[neuron] = screlu_f32(dot as f32 * DOT_SCALE + stack.l1_biases[neuron]);
+        }
+
+        let mut output = stack.l3_bias;
+        for neuron in 0..NNUE_STACK_L2 {
+            let mut sum = stack.l2_biases[neuron];
+            for (w, x) in stack.l2_weights[neuron].iter().zip(&first) {
+                sum += w * x;
+            }
+            output += stack.l3_weights[neuron] * screlu_f32(sum);
+        }
+
+        let eval = output * NNUE_SCALE as f32;
+        eval.clamp(-(i16::MAX as f32), i16::MAX as f32) as i16
     }
 
     pub fn evaluate(board: &Board, net: &NNUENetwork) -> i16 {
@@ -1045,6 +1176,10 @@ mod tests {
     const EMBEDDED_NET_FILE: &str =
         if cfg!(feature = "hidden256") {
             "eval_models/quantised256.bin"
+        } else if cfg!(feature = "layer-stack") && cfg!(feature = "king-buckets-16") {
+            "eval_models/quantised_kls.bin"
+        } else if cfg!(feature = "layer-stack") {
+            "eval_models/quantised_ls.bin"
         } else if cfg!(feature = "king-buckets-16") {
             "eval_models/quantised_kb.bin"
         } else if cfg!(feature = "endgame-buckets") {
@@ -1156,7 +1291,7 @@ mod tests {
     /// from 512 neurons on, both summed already at 256), so the sum, the bias and the scaling run in
     /// 64 bits and the result is clamped to `+-i16::MAX`, which negates for Black without overflow.
     #[test]
-    #[cfg(not(feature = "hidden256"))]
+    #[cfg(not(any(feature = "hidden256", feature = "layer-stack")))]
     fn a_saturated_network_evaluates_to_the_clamp_bound_without_overflow() {
         let fen_service = FenService;
         let white = fen_service.set_fen(crate::model::INIT_BOARD_FEN);
@@ -1175,6 +1310,160 @@ mod tests {
             assert_eq!(NNUEService::evaluate_with_accumulator(&white, &net, &acc), sign * i16::MAX, "w {weight}");
             assert_eq!(NNUEService::evaluate_with_accumulator(&black, &net, &acc), -sign * i16::MAX, "b {weight}");
         }
+    }
+
+    /// Roadmap 9.5: the stacks' f32 tensors in the file order of the trainer - every `l1b`, every
+    /// `l2w` row by row, every `l2b`, every `l3w`, every `l3b` - land in their bucket's fields.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_layer_stacks_are_read_tensor_by_tensor() {
+        let count = NNUE_OUTPUT_BUCKETS * LayerStack::FLOATS;
+        let bytes: Vec<u8> = (0..count).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let stacks = read_layer_stacks(&bytes).unwrap();
+        let (b, l1, l2) = (NNUE_OUTPUT_BUCKETS, NNUE_STACK_L1, NNUE_STACK_L2);
+        let bucket = 3;
+        assert_eq!(stacks[bucket].l1_biases[5], (bucket * l1 + 5) as f32);
+        let l2w = b * l1;
+        assert_eq!(stacks[bucket].l2_weights[7][2], (l2w + bucket * l2 * l1 + 7 * l1 + 2) as f32);
+        let l2b = l2w + b * l2 * l1;
+        assert_eq!(stacks[bucket].l2_biases[9], (l2b + bucket * l2 + 9) as f32);
+        let l3w = l2b + b * l2;
+        assert_eq!(stacks[bucket].l3_weights[31], (l3w + bucket * l2 + 31) as f32);
+        let l3b = l3w + b * l2;
+        assert_eq!(stacks[bucket].l3_bias, (l3b + bucket) as f32);
+        assert_eq!(l3b + b, count);
+
+        let mut bad = bytes.clone();
+        bad[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(read_layer_stacks(&bad).is_err(), "a NaN must be refused");
+        assert!(read_layer_stacks(&bytes[..bytes.len() - 4]).is_err(), "a short tail must be refused");
+    }
+
+    /// A synthetic layer-stack network: small pseudo-random weights in every layer of every bucket.
+    #[cfg(feature = "layer-stack")]
+    fn random_layer_stack_network(seed: u64) -> NNUENetwork {
+        let mut state = seed;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut net = NNUENetwork::new_empty();
+        for row in net.output_weights.iter_mut() {
+            for half in row.iter_mut() {
+                for w in half.iter_mut() {
+                    *w = (next() % 257) as i16 - 128;
+                }
+            }
+        }
+        let mut float = || ((next() % 2001) as f32 - 1000.0) / 1000.0;
+        for stack in net.stacks.iter_mut() {
+            stack.l1_biases.iter_mut().for_each(|b| *b = float() * 0.5);
+            stack.l2_weights.iter_mut().flatten().for_each(|w| *w = float());
+            stack.l2_biases.iter_mut().for_each(|b| *b = float() * 0.5);
+            stack.l3_weights.iter_mut().for_each(|w| *w = float() * 2.0);
+            stack.l3_bias = float();
+        }
+        net.loaded = true;
+        net
+    }
+
+    /// The stack in f64 straight from the trainer's formula, in centipawns for the side to move.
+    #[cfg(feature = "layer-stack")]
+    fn stack_reference(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> f64 {
+        let screlu = |x: f64| x.clamp(0.0, 1.0).powi(2);
+        let stack = &net.stacks[bucket];
+        let first: Vec<f64> = (0..NNUE_STACK_L1).map(|n| {
+            let [uw, tw] = &net.output_weights[bucket * NNUE_STACK_L1 + n];
+            let dot = screlu_dot_reference(us, uw) + screlu_dot_reference(them, tw);
+            screlu(dot as f64 / (NNUE_QA * NNUE_QA * NNUE_QB) as f64 + stack.l1_biases[n] as f64)
+        }).collect();
+        let mut out = stack.l3_bias as f64;
+        for n in 0..NNUE_STACK_L2 {
+            let sum: f64 = stack.l2_biases[n] as f64
+                + stack.l2_weights[n].iter().zip(&first).map(|(&w, x)| w as f64 * x).sum::<f64>();
+            out += stack.l3_weights[n] as f64 * screlu(sum);
+        }
+        out * NNUE_SCALE as f64
+    }
+
+    /// The engine's stack (integer first layer, f32 after it) agrees with the exact f64 formula to
+    /// within one centipawn (truncation) for every bucket and accumulators of every value class.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_layer_stack_matches_the_exact_reference() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut checked = 0;
+        for seed in 1..=4u64 {
+            let net = random_layer_stack_network(seed * 0x1234_5678_9ABC);
+            for _ in 0..20 {
+                let mut us = [0i16; NNUE_HIDDEN_SIZE];
+                let mut them = [0i16; NNUE_HIDDEN_SIZE];
+                for v in us.iter_mut().chain(them.iter_mut()) {
+                    *v = (next() % 400) as i16 - 100;
+                }
+                for bucket in 0..NNUE_OUTPUT_BUCKETS {
+                    let exact = stack_reference(&net, bucket, &us, &them);
+                    let engine = NNUEService::stack_output(&net, bucket, &us, &them) as f64;
+                    let expected = exact.clamp(-(i16::MAX as f64), i16::MAX as f64);
+                    assert!((engine - expected).abs() <= 1.0, "bucket {bucket}: engine {engine}, exact {exact}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 20 * NNUE_OUTPUT_BUCKETS);
+    }
+
+    /// Saturated accumulators and weights at the bound clamp every first-layer neuron at 1; an output
+    /// far beyond the i16 range is clamped to `+-i16::MAX` and negates for Black without overflow.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn a_saturated_layer_stack_evaluates_to_the_clamp_bound() {
+        let fen_service = FenService;
+        let white = fen_service.set_fen(crate::model::INIT_BOARD_FEN);
+        let black = fen_service.set_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+        let mut acc = NNUEAccumulator::new();
+        acc.white = [NNUE_QA as i16; NNUE_HIDDEN_SIZE];
+        acc.black = [NNUE_QA as i16; NNUE_HIDDEN_SIZE];
+        acc.computed = true;
+        for sign in [1i16, -1] {
+            let mut net = NNUENetwork::new_empty();
+            for row in net.output_weights.iter_mut() {
+                *row = [[128 * sign; NNUE_HIDDEN_SIZE]; 2];
+            }
+            for stack in net.stacks.iter_mut() {
+                stack.l2_weights = [[1.0; NNUE_STACK_L1]; NNUE_STACK_L2];
+                stack.l3_weights = [1.0e6 * sign as f32; NNUE_STACK_L2];
+            }
+            net.loaded = true;
+            // With negative first-layer weights every neuron is 0, so only the bias decides.
+            if sign < 0 {
+                for stack in net.stacks.iter_mut() {
+                    stack.l3_bias = -1.0e6;
+                }
+            }
+            assert_eq!(NNUEService::evaluate_with_accumulator(&white, &net, &acc), sign * i16::MAX, "w {sign}");
+            assert_eq!(NNUEService::evaluate_with_accumulator(&black, &net, &acc), -sign * i16::MAX, "b {sign}");
+        }
+    }
+
+    /// The embedded layer-stack network loads with stacks for every bucket and finite values.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_embedded_layer_stack_network_loads() {
+        let net = NNUENetwork::load_embedded().unwrap();
+        assert_eq!(net.stacks.len(), NNUE_OUTPUT_BUCKETS);
+        assert!(net.stacks.iter().any(|s| *s != LayerStack::ZERO), "the stacks were not read");
+        let mut short = NNUENetwork::EMBEDDED_NET_BYTES.to_vec();
+        short.truncate(short.len() - 64);
+        assert!(NNUENetwork::load_from_bytes(&short).is_err());
     }
 
     /// Every row the vector loops read starts on a cache line: the feature transformer

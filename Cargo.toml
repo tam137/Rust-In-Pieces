@@ -43,6 +43,11 @@ endgame-buckets = ["queen-buckets"]
 # builds of networks trained with the trainer's feature of the same name. Off by default. Not combinable
 # with `hidden256` or `queen-buckets` yet.
 king-buckets-16 = []
+# Roadmap 9.5: one layer stack per output bucket (2 x 512 -> 16 -> 32 -> 1, SCReLU) instead of one output
+# neuron; the first stack layer is integer, the rest f32. Embeds `eval_models/quantised_ls.bin`, or with
+# `king-buckets-16` `quantised_kls.bin` (names in `.name`, all untracked). Off by default. Not combinable
+# with `hidden256` or `queen-buckets`.
+layer-stack = []
 
 [build-dependencies]
 # Compiles the vendored Fathom tablebase prober (third_party/fathom, MIT).
