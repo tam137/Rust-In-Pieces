@@ -27,6 +27,9 @@ endgame-buckets = ["queen-buckets"]
 # Roadmap 9.7: 16 king buckets instead of 10 (`KING_LAYOUT_16`), each inside one of the 10; the engine's
 # feature of the same name loads these networks. Not combinable with `queen-buckets` yet.
 king-buckets-16 = []
+# Roadmap 9.5: one layer stack per output bucket (2 x HIDDEN -> 16 -> 32 -> 1, SCReLU) instead of one
+# output neuron; the engine's feature of the same name loads these networks.
+layer-stack = []
 
 [[bin]]
 name = "suprah-nnue-trainer"

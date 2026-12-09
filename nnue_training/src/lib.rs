@@ -48,6 +48,16 @@ pub const INPUT_BUCKETS: usize = if cfg!(feature = "king-buckets-16") { 16 } els
 
 #[cfg(all(feature = "king-buckets-16", feature = "queen-buckets"))]
 compile_error!("the features king-buckets-16 and queen-buckets cannot be combined yet");
+#[cfg(all(feature = "layer-stack", feature = "queen-buckets"))]
+compile_error!("the features layer-stack and queen-buckets cannot be combined");
+
+/// Roadmap 9.5: with the feature `layer-stack` every output bucket has a stack of its own,
+/// `2 x HIDDEN -> STACK_L1 -> SCReLU -> STACK_L2 -> SCReLU -> 1`, instead of one output neuron.
+pub const LAYER_STACK: bool = cfg!(feature = "layer-stack");
+/// Neurons of the first stack layer (`l1`), per output bucket.
+pub const STACK_L1: usize = 16;
+/// Neurons of the second stack layer (`l2`), per output bucket.
+pub const STACK_L2: usize = 32;
 
 /// Output buckets: 8 by piece count, `(pieces - 2) / 4`; 12 with the feature `queen-buckets`
 /// (roadmap 9.2), see [`output_bucket`]. Must match `src/nnue_service.rs`.
@@ -139,11 +149,24 @@ pub fn expected_quantised_bytes(hidden: usize) -> usize {
 /// Size in bytes of a quantised network with `input_buckets` king buckets and this build's output
 /// buckets.
 pub fn quantised_bytes(hidden: usize, input_buckets: usize) -> usize {
-    let values = input_buckets * INPUT_SIZE * hidden // l0w (factoriser merged in)
-        + hidden // l0b
-        + OUTPUT_BUCKETS * 2 * hidden // l1w
-        + OUTPUT_BUCKETS; // l1b
-    (values * size_of::<i16>()).next_multiple_of(FILE_ALIGNMENT)
+    (input_buckets * INPUT_SIZE * hidden * size_of::<i16>() // l0w (factoriser merged in)
+        + tail_bytes(hidden))
+    .next_multiple_of(FILE_ALIGNMENT)
+}
+
+/// Bytes after the feature-transformer weights, without the file padding: `l0b` and the output
+/// side. One output neuron per bucket: `l1w l1b` as i16. With `layer-stack` (roadmap 9.5): `l1w`
+/// as i16 (bucket-major, `STACK_L1` rows of `2 x hidden` per bucket), then `l1b l2w l2b l3w l3b`
+/// as f32, every weight matrix row-major by output neuron.
+pub fn tail_bytes(hidden: usize) -> usize {
+    let l0b = hidden * size_of::<i16>();
+    if LAYER_STACK {
+        let l1w = OUTPUT_BUCKETS * STACK_L1 * 2 * hidden * size_of::<i16>();
+        let floats = OUTPUT_BUCKETS * (STACK_L1 + STACK_L2 * STACK_L1 + STACK_L2 + STACK_L2 + 1);
+        l0b + l1w + floats * size_of::<f32>()
+    } else {
+        l0b + (OUTPUT_BUCKETS * 2 * hidden + OUTPUT_BUCKETS) * size_of::<i16>()
+    }
 }
 
 /// Roadmap 9.7: the 10-bucket network `bytes` as a 16-bucket one ([`KING_LAYOUT_16`]): every new
@@ -155,7 +178,7 @@ pub fn expand_king_buckets(bytes: &[u8]) -> Result<Vec<u8>, String> {
         .find(|&h| quantised_bytes(h, 10) == bytes.len())
         .ok_or_else(|| format!("{} bytes is no 10-king-bucket network size", bytes.len()))?;
     let block = INPUT_SIZE * hidden * size_of::<i16>();
-    let tail = (hidden + OUTPUT_BUCKETS * 2 * hidden + OUTPUT_BUCKETS) * size_of::<i16>();
+    let tail = tail_bytes(hidden);
     let mut out = Vec::with_capacity(quantised_bytes(hidden, 16));
     for bucket in 0..16 {
         let square = KING_LAYOUT_16.iter().position(|&b| b == bucket).expect("every bucket is used");
@@ -261,6 +284,9 @@ pub fn hidden_size_of(bytes: usize) -> Option<usize> {
 /// weights add nothing: the wider network evaluates every position exactly as the original.
 /// The output biases are kept; the file is padded to [`FILE_ALIGNMENT`] as the trainer saves it.
 pub fn pad_network(bytes: &[u8], to: usize) -> Result<Vec<u8>, String> {
+    if LAYER_STACK {
+        return Err("pad does not support layer-stack networks".to_string());
+    }
     let from = hidden_size_of(bytes.len())
         .ok_or_else(|| format!("{} bytes is no quantised network size", bytes.len()))?;
     if to < from {
@@ -540,7 +566,7 @@ mod tests {
                 assert_eq!(i16_at(&expanded, new * block + i), i16_at(&original, old * block + i), "square {square}");
             }
         }
-        let tail = hidden + OUTPUT_BUCKETS * 2 * hidden + OUTPUT_BUCKETS;
+        let tail = tail_bytes(hidden) / 2;
         for i in 0..tail {
             assert_eq!(i16_at(&expanded, 16 * block + i), i16_at(&original, 10 * block + i), "tail {i}");
         }
@@ -561,7 +587,11 @@ mod tests {
 
     /// File size of a 256-neuron network: 8 buckets (every release up to v0.55.0-NNUE), or 12 with
     /// `queen-buckets`.
-    const SIZE_256: usize = if cfg!(feature = "king-buckets-16") {
+    const SIZE_256: usize = if LAYER_STACK && cfg!(feature = "king-buckets-16") {
+        6_442_048
+    } else if LAYER_STACK {
+        4_082_752
+    } else if cfg!(feature = "king-buckets-16") {
         6_300_224
     } else if cfg!(feature = "endgame-buckets") {
         3_949_120
@@ -575,7 +605,11 @@ mod tests {
     fn quantised_size_of_the_current_network() {
         assert_eq!(expected_quantised_bytes(256), SIZE_256);
         // 512 neurons: the engine's `quantised.bin`, or the 12-bucket `quantised_qb.bin`.
-        let size_512 = if cfg!(feature = "king-buckets-16") {
+        let size_512 = if LAYER_STACK && cfg!(feature = "king-buckets-16") {
+            12_865_088
+        } else if LAYER_STACK {
+            8_146_496
+        } else if cfg!(feature = "king-buckets-16") {
             12_600_384
         } else if cfg!(feature = "endgame-buckets") {
             7_898_176
@@ -592,8 +626,7 @@ mod tests {
         for hidden in [32, 256, 512, 768, 1024] {
             assert_eq!(expected_quantised_bytes(hidden) % FILE_ALIGNMENT, 0);
         }
-        let raw_512 = 2
-            * (INPUT_BUCKETS * INPUT_SIZE * 512 + 512 + OUTPUT_BUCKETS * 2 * 512 + OUTPUT_BUCKETS);
+        let raw_512 = 2 * (INPUT_BUCKETS * INPUT_SIZE * 512) + tail_bytes(512);
         assert!(expected_quantised_bytes(512) >= raw_512);
         assert!(expected_quantised_bytes(512) < raw_512 + FILE_ALIGNMENT);
     }
@@ -730,6 +763,7 @@ mod tests {
     }
 
     /// A synthetic network of `hidden` neurons whose every value is distinct and non-zero.
+    #[cfg(not(feature = "layer-stack"))]
     fn numbered_network(hidden: usize) -> Vec<u8> {
         let values = INPUT_BUCKETS * INPUT_SIZE * hidden + hidden + OUTPUT_BUCKETS * 2 * hidden + OUTPUT_BUCKETS;
         let mut bytes: Vec<u8> = (0..values)
@@ -751,6 +785,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "layer-stack"))]
     fn padding_keeps_every_value_and_adds_zero_neurons() {
         let (from, to) = (32, 64);
         let original = numbered_network(from);
@@ -774,15 +809,35 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "layer-stack"))]
     fn padding_to_the_same_width_is_the_identity() {
         let original = numbered_network(32);
         assert_eq!(pad_network(&original, 32).unwrap(), original);
     }
 
     #[test]
+    #[cfg(not(feature = "layer-stack"))]
     fn padding_refuses_unknown_sizes_and_narrowing() {
         assert!(pad_network(&[0u8; 100], 512).is_err());
         assert!(pad_network(&numbered_network(64), 32).is_err());
+    }
+
+    /// Roadmap 9.5: a layer-stack network cannot be widened with zero neurons this way.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn padding_refuses_layer_stack_networks() {
+        assert!(pad_network(&vec![0u8; expected_quantised_bytes(32)], 64).is_err());
+    }
+
+    /// The layer-stack tail: l0b and l1w in i16, the five small tensors in f32.
+    #[test]
+    fn the_tail_holds_the_output_side_of_this_build() {
+        let expected = if LAYER_STACK {
+            2 * 512 + 2 * OUTPUT_BUCKETS * 16 * 1024 + 4 * OUTPUT_BUCKETS * (16 + 32 * 16 + 32 + 32 + 1)
+        } else {
+            2 * (512 + OUTPUT_BUCKETS * 1024 + OUTPUT_BUCKETS)
+        };
+        assert_eq!(tail_bytes(512), expected);
     }
 
     #[test]

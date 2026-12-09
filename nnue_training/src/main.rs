@@ -3,6 +3,8 @@
 //! Architecture (N1, the layout the engine loads):
 //! `(768 x 10 king buckets, horizontally mirrored -> HIDDEN) x 2 -> 1 x 8 output buckets`,
 //! SCReLU, with a 768 x HIDDEN factoriser that is merged into every king bucket on save.
+//! With the feature `layer-stack` (roadmap 9.5) every output bucket selects a stack
+//! `2 x HIDDEN -> 16 -> SCReLU -> 32 -> SCReLU -> 1` instead of one output neuron.
 //! Quantisation and file layout match `src/nnue_service.rs`.
 
 #[cfg(not(any(feature = "hip", feature = "cpu")))]
@@ -26,7 +28,7 @@ use bullet::{
 };
 use suprah_nnue_trainer::{
     BATCH_SIZE, BUCKET_LAYOUT, Command, Config, EvalRequest, INITIAL_LR, INPUT_BUCKETS, INPUT_SIZE,
-    OUTPUT_BUCKETS, PadRequest, QA, QB, USAGE, expected_quantised_bytes, format_reference_line,
+    LAYER_STACK, OUTPUT_BUCKETS, PadRequest, QA, QB, STACK_L1, STACK_L2, USAGE, expected_quantised_bytes, format_reference_line,
     pad_network, parse_args, record_bucket, reference_fens,
 };
 use bullet::game::formats::bulletformat::ChessBoard;
@@ -157,25 +159,7 @@ fn build_trainer(hidden: usize) -> Trainer {
         .optimiser(AdamW)
         .inputs(ChessBucketsMirrored::new(BUCKET_LAYOUT))
         .output_buckets(Outputs::default())
-        .save_format(&[
-            SavedFormat::id("l0w")
-                .transform(|store, weights| {
-                    let factoriser = store.get("l0f").values.repeat(NUM_INPUT_BUCKETS);
-                    weights
-                        .into_iter()
-                        .zip(factoriser)
-                        .map(|(w, f)| w + f)
-                        .collect()
-                })
-                .round()
-                .quantise::<i16>(QA),
-            SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            SavedFormat::id("l1w")
-                .round()
-                .quantise::<i16>(QB)
-                .transpose(),
-            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
-        ])
+        .save_format(&save_format())
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
             let l0f =
@@ -185,12 +169,21 @@ fn build_trainer(hidden: usize) -> Trainer {
             let mut l0 = builder.new_affine("l0", INPUT_SIZE * NUM_INPUT_BUCKETS, hidden);
             l0.weights = l0.weights + expanded_factoriser;
 
-            let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
-
             let stm_hidden = l0.forward(stm_inputs).screlu();
             let ntm_hidden = l0.forward(ntm_inputs).screlu();
-            l1.forward(stm_hidden.concat(ntm_hidden))
-                .select(output_buckets)
+            let hidden_layer = stm_hidden.concat(ntm_hidden);
+
+            if LAYER_STACK {
+                let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS * STACK_L1);
+                let l2 = builder.new_affine("l2", STACK_L1, OUTPUT_BUCKETS * STACK_L2);
+                let l3 = builder.new_affine("l3", STACK_L2, OUTPUT_BUCKETS);
+                let first = l1.forward(hidden_layer).select(output_buckets).screlu();
+                let second = l2.forward(first).select(output_buckets).screlu();
+                l3.forward(second).select(output_buckets)
+            } else {
+                let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
+                l1.forward(hidden_layer).select(output_buckets)
+            }
         });
 
     let clip = AdamWParams {
@@ -201,6 +194,44 @@ fn build_trainer(hidden: usize) -> Trainer {
     trainer.optimiser.set_params_for_weight("l0w", clip);
     trainer.optimiser.set_params_for_weight("l0f", clip);
     trainer
+}
+
+/// The file layout the engine loads (`src/nnue_service.rs`): the feature transformer in i16 at
+/// `QA`, then one output neuron per bucket in i16 (`QB`, bias `QA * QB`), or with `layer-stack` the
+/// first stack layer in i16 (`QB`) and the rest of every stack in f32. `transpose` turns bullet's
+/// column-major matrices into rows by output neuron; `select` takes bucket `b`'s rows
+/// `b * N .. (b + 1) * N` of each stack layer.
+fn save_format() -> Vec<SavedFormat> {
+    let mut format = vec![
+        SavedFormat::id("l0w")
+            .transform(|store, weights| {
+                let factoriser = store.get("l0f").values.repeat(NUM_INPUT_BUCKETS);
+                weights
+                    .into_iter()
+                    .zip(factoriser)
+                    .map(|(w, f)| w + f)
+                    .collect()
+            })
+            .round()
+            .quantise::<i16>(QA),
+        SavedFormat::id("l0b").round().quantise::<i16>(QA),
+        SavedFormat::id("l1w")
+            .round()
+            .quantise::<i16>(QB)
+            .transpose(),
+    ];
+    if LAYER_STACK {
+        format.extend([
+            SavedFormat::id("l1b"),
+            SavedFormat::id("l2w").transpose(),
+            SavedFormat::id("l2b"),
+            SavedFormat::id("l3w").transpose(),
+            SavedFormat::id("l3b"),
+        ]);
+    } else {
+        format.push(SavedFormat::id("l1b").round().quantise::<i16>(QA * QB));
+    }
+    format
 }
 
 /// Prints the floating-point evaluation of every reference FEN for a checkpoint.
@@ -282,10 +313,17 @@ fn print_config(cfg: &Config) {
         "Superbatches    : {} to {} ({} batches of {BATCH_SIZE})",
         cfg.start_superbatch, cfg.superbatches, cfg.batches_per_superbatch
     );
-    println!(
-        "Layout          : (768x{INPUT_BUCKETS} mirrored -> {})x2 -> 1x{OUTPUT_BUCKETS}, SCReLU",
-        cfg.hidden
-    );
+    if LAYER_STACK {
+        println!(
+            "Layout          : (768x{INPUT_BUCKETS} mirrored -> {})x2 -> ({STACK_L1} -> {STACK_L2} -> 1)x{OUTPUT_BUCKETS}, SCReLU",
+            cfg.hidden
+        );
+    } else {
+        println!(
+            "Layout          : (768x{INPUT_BUCKETS} mirrored -> {})x2 -> 1x{OUTPUT_BUCKETS}, SCReLU",
+            cfg.hidden
+        );
+    }
     println!("WDL / scale     : {} / {}", cfg.wdl, cfg.eval_scale);
     println!(
         "Learning rate   : cosine {INITIAL_LR} -> {:e}",
