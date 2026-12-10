@@ -160,7 +160,9 @@ fn zeroed_aligned_box<T: Copy>() -> Box<CacheAligned<T>> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerStack {
     pub l1_biases: [f32; NNUE_STACK_L1],
-    pub l2_weights: [[f32; NNUE_STACK_L1]; NNUE_STACK_L2],
+    /// By input neuron (the file stores them by output neuron), so the layer runs as one vector
+    /// update of all `NNUE_STACK_L2` neurons per input.
+    pub l2_weights: [[f32; NNUE_STACK_L2]; NNUE_STACK_L1],
     pub l2_biases: [f32; NNUE_STACK_L2],
     pub l3_weights: [f32; NNUE_STACK_L2],
     pub l3_bias: f32,
@@ -169,7 +171,7 @@ pub struct LayerStack {
 impl LayerStack {
     const ZERO: Self = Self {
         l1_biases: [0.0; NNUE_STACK_L1],
-        l2_weights: [[0.0; NNUE_STACK_L1]; NNUE_STACK_L2],
+        l2_weights: [[0.0; NNUE_STACK_L2]; NNUE_STACK_L1],
         l2_biases: [0.0; NNUE_STACK_L2],
         l3_weights: [0.0; NNUE_STACK_L2],
         l3_bias: 0.0,
@@ -216,8 +218,8 @@ fn read_layer_stacks(bytes: &[u8]) -> Result<Vec<LayerStack>, String> {
         for b in stack.l1_biases.iter_mut() { *b = next()?; }
     }
     for stack in stacks.iter_mut() {
-        for row in stack.l2_weights.iter_mut() {
-            for w in row.iter_mut() { *w = next()?; }
+        for output in 0..NNUE_STACK_L2 {
+            for input in 0..NNUE_STACK_L1 { stack.l2_weights[input][output] = next()?; }
         }
     }
     for stack in stacks.iter_mut() {
@@ -1289,6 +1291,27 @@ impl NNUEService {
         sums
     }
 
+    /// The f32 layers after the first: `NNUE_STACK_L1 -> NNUE_STACK_L2 -> SCReLU -> 1`. The second
+    /// layer adds one input's weights to all its neurons at a time (vectorised); each neuron still
+    /// sums bias and products in input order, so the result is the plain loop's to the bit. The
+    /// output sum stays sequential for the same reason.
+    #[cfg(feature = "layer-stack")]
+    #[inline(always)]
+    fn stack_tail(stack: &LayerStack, first: &[f32; NNUE_STACK_L1]) -> f32 {
+        let mut hidden = stack.l2_biases;
+        for (x, weights) in first.iter().zip(&stack.l2_weights) {
+            for (h, w) in hidden.iter_mut().zip(weights) {
+                *h += w * x;
+            }
+        }
+        let activated: [f32; NNUE_STACK_L2] = std::array::from_fn(|n| stack.l3_weights[n] * screlu_f32(hidden[n]));
+        let mut output = stack.l3_bias;
+        for product in activated {
+            output += product;
+        }
+        output
+    }
+
     #[cfg(feature = "layer-stack")]
     #[inline(always)]
     fn stack_output(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> i16 {
@@ -1298,16 +1321,7 @@ impl NNUEService {
         let first: [f32; NNUE_STACK_L1] =
             std::array::from_fn(|neuron| screlu_f32(dots[neuron] as f32 * DOT_SCALE + stack.l1_biases[neuron]));
 
-        let mut output = stack.l3_bias;
-        for neuron in 0..NNUE_STACK_L2 {
-            let mut sum = stack.l2_biases[neuron];
-            for (w, x) in stack.l2_weights[neuron].iter().zip(&first) {
-                sum += w * x;
-            }
-            output += stack.l3_weights[neuron] * screlu_f32(sum);
-        }
-
-        let eval = output * NNUE_SCALE as f32;
+        let eval = Self::stack_tail(stack, &first) * NNUE_SCALE as f32;
         eval.clamp(-(i16::MAX as f32), i16::MAX as f32) as i16
     }
 
@@ -1479,7 +1493,7 @@ mod tests {
         let bucket = 3;
         assert_eq!(stacks[bucket].l1_biases[5], (bucket * l1 + 5) as f32);
         let l2w = b * l1;
-        assert_eq!(stacks[bucket].l2_weights[7][2], (l2w + bucket * l2 * l1 + 7 * l1 + 2) as f32);
+        assert_eq!(stacks[bucket].l2_weights[2][7], (l2w + bucket * l2 * l1 + 7 * l1 + 2) as f32);
         let l2b = l2w + b * l2 * l1;
         assert_eq!(stacks[bucket].l2_biases[9], (l2b + bucket * l2 + 9) as f32);
         let l3w = l2b + b * l2;
@@ -1538,14 +1552,14 @@ mod tests {
         let mut out = stack.l3_bias as f64;
         for n in 0..NNUE_STACK_L2 {
             let sum: f64 = stack.l2_biases[n] as f64
-                + stack.l2_weights[n].iter().zip(&first).map(|(&w, x)| w as f64 * x).sum::<f64>();
+                + (0..NNUE_STACK_L1).map(|k| stack.l2_weights[k][n] as f64 * first[k]).sum::<f64>();
             out += stack.l3_weights[n] as f64 * screlu(sum);
         }
         out * NNUE_SCALE as f64
     }
 
     /// The engine's stack (integer first layer, f32 after it) agrees with the exact f64 formula to
-    /// within one centipawn (truncation) for every bucket and accumulators of every value class.
+    /// within one centipawn (truncation, plus f32 rounding) for every bucket and accumulators of every value class.
     #[test]
     #[cfg(feature = "layer-stack")]
     fn the_layer_stack_matches_the_exact_reference() {
@@ -1569,7 +1583,9 @@ mod tests {
                     let exact = stack_reference(&net, bucket, &us, &them);
                     let engine = NNUEService::stack_output(&net, bucket, &us, &them) as f64;
                     let expected = exact.clamp(-(i16::MAX as f64), i16::MAX as f64);
-                    assert!((engine - expected).abs() <= 1.0, "bucket {bucket}: engine {engine}, exact {exact}");
+                    // Truncation costs up to 1 cp; f32 rounding can push a value just above an
+                    // integer below it (127.99997 -> 127 against 128.00005), hence the 0.01 cp margin.
+                    assert!((engine - expected).abs() <= 1.01, "bucket {bucket}: engine {engine}, exact {exact}");
                     checked += 1;
                 }
             }
@@ -1629,6 +1645,38 @@ mod tests {
         assert_eq!(checked, 3 * 6 * 4 * NNUE_OUTPUT_BUCKETS);
     }
 
+    /// Roadmap 9.5b B4: the f32 layers after the first, run as 16 vector updates of all 32 second-
+    /// layer neurons, give bit for bit what the neuron-by-neuron loop gives: every neuron still sums
+    /// its bias and then the 16 products in input order.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_vectorised_tail_equals_the_neuron_by_neuron_loop() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in 1..=4u64 {
+            let net = random_layer_stack_network(seed * 0x9E37_79B9);
+            for stack in &net.stacks {
+                for _ in 0..50 {
+                    let first: [f32; NNUE_STACK_L1] = std::array::from_fn(|_| (next() % 1001) as f32 / 1000.0);
+                    let mut expected = stack.l3_bias;
+                    for neuron in 0..NNUE_STACK_L2 {
+                        let mut sum = stack.l2_biases[neuron];
+                        for (input, x) in first.iter().enumerate() {
+                            sum += stack.l2_weights[input][neuron] * x;
+                        }
+                        expected += stack.l3_weights[neuron] * screlu_f32(sum);
+                    }
+                    assert_eq!(NNUEService::stack_tail(stack, &first).to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
     /// Saturated accumulators and weights at the bound clamp every first-layer neuron at 1; an output
     /// far beyond the i16 range is clamped to `+-i16::MAX` and negates for Black without overflow.
     #[test]
@@ -1647,7 +1695,7 @@ mod tests {
                 *row = [[128 * sign; NNUE_HIDDEN_SIZE]; 2];
             }
             for stack in net.stacks.iter_mut() {
-                stack.l2_weights = [[1.0; NNUE_STACK_L1]; NNUE_STACK_L2];
+                stack.l2_weights = [[1.0; NNUE_STACK_L2]; NNUE_STACK_L1];
                 stack.l3_weights = [1.0e6 * sign as f32; NNUE_STACK_L2];
             }
             net.rebuild_stack_columns();
