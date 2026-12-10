@@ -531,10 +531,28 @@ impl NNUEService {
         sum
     }
 
-    /// The 512-neuron network (the default since v0.60.0-NNUE) sums 32-bit chunks of `SCRELU_CHUNK` neurons, each exact as above, in
-    /// 64 bits: one perspective of 512 saturated neurons already exceeds 32 bits.
+    /// The 512-neuron network (the default since v0.60.0-NNUE): the same products in 64 bits, one
+    /// perspective of 512 saturated neurons already exceeds 32 bits. With AVX2 the 256-bit kernel
+    /// [`Self::screlu_dot_avx2`] (the auto-vectorised loop runs at 128 bits only), otherwise
+    /// [`Self::screlu_dot_scalar`]; both give the exact formula's value.
     #[cfg(not(feature = "hidden256"))]
+    #[inline(always)]
     fn screlu_dot(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            // SAFETY: the binary is built for AVX2.
+            unsafe { Self::screlu_dot_avx2(acc, weights) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            Self::screlu_dot_scalar(acc, weights)
+        }
+    }
+
+    /// The portable 512-neuron dot product: 32-bit chunks of `SCRELU_CHUNK` neurons, each exact as
+    /// in the 256-neuron code, summed in 64 bits.
+    #[cfg(all(not(feature = "hidden256"), any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
+    fn screlu_dot_scalar(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
         let (acc_chunks, _) = acc.as_chunks::<SCRELU_CHUNK>();
         let (weight_chunks, _) = weights.as_chunks::<SCRELU_CHUNK>();
         let mut total: i64 = 0;
@@ -548,6 +566,46 @@ impl NNUEService {
             total += sum as i64;
         }
         total
+    }
+
+    /// [`Self::screlu_dot_scalar`] with 256-bit AVX2: 32 neurons per step, `mullo(c, w)` (exact in
+    /// 16 bits, see `MAX_OUTPUT_WEIGHT`) and `madd(.., c)` into two registers of eight 32-bit lanes.
+    /// Every lane collects `NNUE_HIDDEN_SIZE / 8` products of at most `255^2 * 128` and so cannot
+    /// overflow (asserted below); the lanes are summed in 64 bits. The value is the exact formula's.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[cfg(all(not(feature = "hidden256"), target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn screlu_dot_avx2(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
+        use std::arch::x86_64::*;
+        const _: () = assert!(
+            (NNUE_QA as i64) * (NNUE_QA as i64) * (MAX_OUTPUT_WEIGHT as i64) * (NNUE_HIDDEN_SIZE as i64 / 8) <= i32::MAX as i64,
+            "one 32-bit lane must hold its share of the products"
+        );
+        let zero = _mm256_setzero_si256();
+        let ceiling = _mm256_set1_epi16(NNUE_QA as i16);
+        let term = |a: *const i16, w: *const i16| {
+            // SAFETY: the caller passes pointers to 16 readable i16 each; unaligned loads.
+            let (a, w) = unsafe { (_mm256_loadu_si256(a as *const __m256i), _mm256_loadu_si256(w as *const __m256i)) };
+            let clamped = _mm256_min_epi16(_mm256_max_epi16(a, zero), ceiling);
+            _mm256_madd_epi16(_mm256_mullo_epi16(clamped, w), clamped)
+        };
+        let (mut even, mut odd) = (zero, zero);
+        for (a, w) in acc.as_chunks::<32>().0.iter().zip(weights.as_chunks::<32>().0) {
+            // SAFETY: `a` and `w` are 32 i16 each: two halves of 16.
+            unsafe {
+                even = _mm256_add_epi32(even, term(a.as_ptr(), w.as_ptr()));
+                odd = _mm256_add_epi32(odd, term(a.as_ptr().add(16), w.as_ptr().add(16)));
+            }
+        }
+        let lanes = _mm256_add_epi32(even, odd);
+        let wide = _mm256_add_epi64(
+            _mm256_cvtepi32_epi64(_mm256_castsi256_si128(lanes)),
+            _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(lanes)),
+        );
+        let half = _mm_add_epi64(_mm256_castsi256_si128(wide), _mm256_extracti128_si256::<1>(wide));
+        _mm_cvtsi128_si64(half) + _mm_extract_epi64::<1>(half)
     }
 
     pub fn refresh_perspective(
@@ -965,11 +1023,29 @@ mod tests {
                 acc[i] = if round % 4 == 0 { edges_acc[(r % 8) as usize] } else { (r as i16) % 600 - 150 };
                 weights[i] = if round % 3 == 0 { edges_w[((r >> 20) % 7) as usize] } else { ((r >> 32) % 257) as i16 - 128 };
             }
-            assert_eq!(NNUEService::screlu_dot(&acc, &weights) as i64, screlu_dot_reference(&acc, &weights), "round {round}");
+            let expected = screlu_dot_reference(&acc, &weights);
+            assert_eq!(NNUEService::screlu_dot(&acc, &weights) as i64, expected, "round {round}");
+            #[cfg(not(feature = "hidden256"))]
+            check_screlu_dot_kernels(&acc, &weights, expected);
         }
         let full = [NNUE_QA as i16; NNUE_HIDDEN_SIZE];
         for w in [128i16, -128] {
-            assert_eq!(NNUEService::screlu_dot(&full, &[w; NNUE_HIDDEN_SIZE]) as i64, screlu_dot_reference(&full, &[w; NNUE_HIDDEN_SIZE]));
+            let expected = screlu_dot_reference(&full, &[w; NNUE_HIDDEN_SIZE]);
+            assert_eq!(NNUEService::screlu_dot(&full, &[w; NNUE_HIDDEN_SIZE]) as i64, expected);
+            #[cfg(not(feature = "hidden256"))]
+            check_screlu_dot_kernels(&full, &[w; NNUE_HIDDEN_SIZE], expected);
+        }
+    }
+
+    /// The portable and, where the CPU has it, the AVX2 dot product both give `expected`, whichever
+    /// of them the build dispatches to.
+    #[cfg(not(feature = "hidden256"))]
+    fn check_screlu_dot_kernels(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE], expected: i64) {
+        assert_eq!(NNUEService::screlu_dot_scalar(acc, weights), expected, "scalar");
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 is available on this CPU.
+            assert_eq!(unsafe { NNUEService::screlu_dot_avx2(acc, weights) }, expected, "avx2");
         }
     }
 
