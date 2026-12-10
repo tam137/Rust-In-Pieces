@@ -181,19 +181,57 @@ impl LayerStack {
     const FLOATS: usize = NNUE_STACK_L1 + NNUE_STACK_L2 * NNUE_STACK_L1 + NNUE_STACK_L2 + NNUE_STACK_L2 + 1;
 }
 
-/// Pairs of hidden neurons per 32-bit partial sum of the sparse first stack layer.
-#[cfg(feature = "layer-stack")]
-const STACK_CHUNK_PAIRS: usize = SCRELU_CHUNK / 2;
+/// Hidden neurons per group of the 8-bit sparse first stack layer: four u8 activations form one
+/// 32-bit lane, the unit `maddubs` multiplies against four i8 weights of a row.
+const STACK_GROUP: usize = 4;
+/// Groups over both perspectives.
+const STACK_GROUPS: usize = 2 * NNUE_HIDDEN_SIZE / STACK_GROUP;
+/// The first stack layer's activation is `clamp(v, 0, QA)^2 >> STACK_ACTIVATION_SHIFT`, rounded:
+/// `255^2 / 512` keeps it at most 127, so `maddubs` (two products of `127 * 128` summed in 16 bits)
+/// cannot saturate.
+const STACK_ACTIVATION_SHIFT: u32 = 9;
+const _: () = assert!(
+    ((NNUE_QA * NNUE_QA + (1 << (STACK_ACTIVATION_SHIFT - 1))) >> STACK_ACTIVATION_SHIFT) <= 127,
+    "the 8-bit stack activation must stay below 128"
+);
 
-/// One pair of hidden neurons' first-stack-layer weights for all `NNUE_STACK_L1` rows of a bucket,
-/// row-interleaved `[row 0 a, row 0 b, row 1 a, row 1 b, ..]` (roadmap 9.5b): a nonzero pair of the
-/// clamped accumulator adds this one cache line to all rows at once.
+/// One group of four hidden neurons' first-stack-layer weights for all `NNUE_STACK_L1` rows of a
+/// bucket as i8, row by row `[row 0: n0 n1 n2 n3, row 1: ..]` (roadmap 9.5b B3): a nonzero group of
+/// activations adds this one cache line to all rows at once.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
-pub struct StackColumn(pub [i16; 2 * NNUE_STACK_L1]);
+pub struct StackColumn(pub [i8; STACK_GROUP * NNUE_STACK_L1]);
 
 impl StackColumn {
-    const ZERO: Self = Self([0; 2 * NNUE_STACK_L1]);
+    const ZERO: Self = Self([0; STACK_GROUP * NNUE_STACK_L1]);
+}
+
+/// For every 8-bit mask, the positions of its set bits in ascending order, padded with zeros: the
+/// AVX2 first stack layer appends a block's nonzero groups with one 16-byte store.
+#[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
+static STACK_NONZERO_LANES: [[u16; 8]; 256] = {
+    let mut table = [[0u16; 8]; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let (mut bit, mut next) = (0, 0);
+        while bit < 8 {
+            if mask >> bit & 1 == 1 {
+                table[mask][next] = bit as u16;
+                next += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    table
+};
+
+/// The first stack layer's activation of one accumulator value, `round(clamp(v, 0, QA)^2 / 512)`.
+#[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
+#[inline(always)]
+fn stack_activation(value: i16) -> u8 {
+    let clamped = value.clamp(0, NNUE_QA as i16) as u32;
+    ((clamped * clamped + (1 << (STACK_ACTIVATION_SHIFT - 1))) >> STACK_ACTIVATION_SHIFT) as u8
 }
 
 /// The trainer's SCReLU on a float: `clamp(x, 0, 1)^2`.
@@ -246,8 +284,8 @@ pub struct NNUENetwork {
     pub output_biases: Box<[i16; NNUE_OUTPUT_BUCKETS]>,
     /// With `layer-stack`, the floating-point rest of every bucket's stack; empty otherwise.
     pub stacks: Vec<LayerStack>,
-    /// With `layer-stack`, `output_weights` by pair of hidden neurons for the sparse first layer,
-    /// index `(bucket * 2 + half) * NNUE_HIDDEN_SIZE / 2 + pair`; empty otherwise. Derived from
+    /// With `layer-stack`, `output_weights` as i8 by group of four hidden neurons for the sparse
+    /// first layer, index `(bucket * 2 + half) * NNUE_HIDDEN_SIZE / 4 + group`; empty otherwise. Derived from
     /// `output_weights` by [`Self::rebuild_stack_columns`].
     pub stack_columns: Vec<StackColumn>,
     pub loaded: bool,
@@ -277,7 +315,7 @@ impl NNUENetwork {
             output_biases: Box::new([0i16; NNUE_OUTPUT_BUCKETS]),
             stacks: if NNUE_LAYER_STACK { vec![LayerStack::ZERO; NNUE_OUTPUT_BUCKETS] } else { Vec::new() },
             stack_columns: if NNUE_LAYER_STACK {
-                vec![StackColumn::ZERO; NNUE_OUTPUT_BUCKETS * NNUE_HIDDEN_SIZE]
+                vec![StackColumn::ZERO; NNUE_OUTPUT_BUCKETS * STACK_GROUPS]
             } else {
                 Vec::new()
             },
@@ -285,20 +323,22 @@ impl NNUENetwork {
         }
     }
 
-    /// Rebuilds [`Self::stack_columns`] from `output_weights`; a no-op without `layer-stack`.
+    /// Rebuilds [`Self::stack_columns`] from `output_weights`; a no-op without `layer-stack`. The
+    /// loader has checked that every weight fits in an i8.
     pub fn rebuild_stack_columns(&mut self) {
         if !NNUE_LAYER_STACK {
             return;
         }
-        let pairs = NNUE_HIDDEN_SIZE / 2;
+        let groups = NNUE_HIDDEN_SIZE / STACK_GROUP;
         for bucket in 0..NNUE_OUTPUT_BUCKETS {
             for half in 0..2 {
-                for pair in 0..pairs {
-                    let column = &mut self.stack_columns[(bucket * 2 + half) * pairs + pair].0;
+                for group in 0..groups {
+                    let column = &mut self.stack_columns[(bucket * 2 + half) * groups + group].0;
                     for row in 0..NNUE_STACK_L1 {
                         let weights = &self.output_weights[bucket * NNUE_STACK_L1 + row][half];
-                        column[2 * row] = weights[2 * pair];
-                        column[2 * row + 1] = weights[2 * pair + 1];
+                        for k in 0..STACK_GROUP {
+                            column[STACK_GROUP * row + k] = weights[STACK_GROUP * group + k] as i8;
+                        }
                     }
                 }
             }
@@ -375,6 +415,12 @@ impl NNUENetwork {
                 "NNUE output weight {} is outside +-{}: the SCReLU product clamp(v) * w would overflow 16 bits",
                 w, MAX_OUTPUT_WEIGHT
             ));
+        }
+
+        if NNUE_LAYER_STACK
+            && let Some(&w) = net.output_weights.iter().flatten().flatten().find(|w| i8::try_from(**w).is_err())
+        {
+            return Err(format!("NNUE first stack layer weight {w} does not fit the 8-bit layer (-128..=127)"));
         }
 
         net.rebuild_stack_columns();
@@ -1174,12 +1220,10 @@ impl NNUEService {
         eval.clamp(-(i16::MAX as i64), i16::MAX as i64) as i16
     }
 
-    /// Roadmap 9.5: the stack of `bucket`, in centipawns for the side to move. The first layer takes
-    /// the exact integer SCReLU dot products of the output neuron it replaces (`screlu_dot`, values at
-    /// `QA * QA * QB`), scaled to the trainer's floats; the rest follows the trainer in f32. The
-    /// result is truncated towards zero like the integer output layer and clamped symmetrically.
-    /// The first stack layer's integer dot products, `sum clamp(v)^2 * w` over both perspectives for
-    /// every row of `bucket`, exactly as `screlu_dot` row by row would give them (roadmap 9.5b).
+    /// The first stack layer's integer dot products for every row of `bucket` (roadmap 9.5b B3):
+    /// `sum a * w` over both perspectives with the 8-bit activations `a` of [`stack_activation`] and
+    /// the i8 weights, in units of `QA^2 * QB / 512`. Exact in 32 bits: at most
+    /// `2 * NNUE_HIDDEN_SIZE * 127 * 128` per row.
     #[cfg(feature = "layer-stack")]
     #[inline(always)]
     fn stack_first_layer(
@@ -1187,106 +1231,132 @@ impl NNUEService {
         bucket: usize,
         us: &[i16; NNUE_HIDDEN_SIZE],
         them: &[i16; NNUE_HIDDEN_SIZE],
-    ) -> [i64; NNUE_STACK_L1] {
+    ) -> [i32; NNUE_STACK_L1] {
+        let columns: &[StackColumn; STACK_GROUPS] =
+            net.stack_columns[bucket * STACK_GROUPS..(bucket + 1) * STACK_GROUPS].try_into().unwrap();
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             // SAFETY: the binary is built for AVX2.
-            Self::stack_first_layer_with(net, bucket, us, them, |acc, cols| unsafe { Self::stack_chunk_avx2(acc, cols) })
+            unsafe { Self::stack_first_layer_avx2(us, them, columns) }
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
-            Self::stack_first_layer_with(net, bucket, us, them, Self::stack_chunk_scalar)
+            Self::stack_first_layer_scalar(us, them, columns)
         }
     }
 
-    /// [`Self::stack_first_layer`] with the chunk kernel given: each `SCRELU_CHUNK` of a perspective
-    /// is summed in 32 bits (exact, see the assertion at `SCRELU_CHUNK`), the chunks in 64.
-    #[cfg(feature = "layer-stack")]
-    #[inline(always)]
-    fn stack_first_layer_with(
-        net: &NNUENetwork,
-        bucket: usize,
+    /// [`Self::stack_first_layer`] on the bucket's columns, portable: every group of four values
+    /// with a nonzero activation adds its column to all rows.
+    #[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
+    fn stack_first_layer_scalar(
         us: &[i16; NNUE_HIDDEN_SIZE],
         them: &[i16; NNUE_HIDDEN_SIZE],
-        chunk: impl Fn(&[i16; SCRELU_CHUNK], &[StackColumn; STACK_CHUNK_PAIRS]) -> [i32; NNUE_STACK_L1],
-    ) -> [i64; NNUE_STACK_L1] {
-        let pairs = NNUE_HIDDEN_SIZE / 2;
-        let mut total = [0i64; NNUE_STACK_L1];
-        for (half, acc) in [us, them].into_iter().enumerate() {
-            let start = (bucket * 2 + half) * pairs;
-            let (columns, _) = net.stack_columns[start..start + pairs].as_chunks::<STACK_CHUNK_PAIRS>();
-            let (values, _) = acc.as_chunks::<SCRELU_CHUNK>();
-            for (values, columns) in values.iter().zip(columns) {
-                for (sum, part) in total.iter_mut().zip(chunk(values, columns)) {
-                    *sum += part as i64;
-                }
-            }
-        }
-        total
-    }
-
-    /// One chunk of the sparse first stack layer, portable: every pair of clamped values with a
-    /// nonzero member adds `c * (c * w)` (the inner product in 16 bits, exact for |w| <= 128) to all
-    /// rows.
-    #[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
-    fn stack_chunk_scalar(acc: &[i16; SCRELU_CHUNK], columns: &[StackColumn; STACK_CHUNK_PAIRS]) -> [i32; NNUE_STACK_L1] {
+        columns: &[StackColumn; STACK_GROUPS],
+    ) -> [i32; NNUE_STACK_L1] {
         let mut sums = [0i32; NNUE_STACK_L1];
-        for ([a, b], column) in acc.as_chunks::<2>().0.iter().zip(columns) {
-            let (a, b) = (a.clamp(&0, &(NNUE_QA as i16)), b.clamp(&0, &(NNUE_QA as i16)));
-            if *a == 0 && *b == 0 {
+        let groups = us.as_chunks::<STACK_GROUP>().0.iter().chain(them.as_chunks::<STACK_GROUP>().0);
+        for (group, column) in groups.zip(columns) {
+            let a = group.map(stack_activation);
+            if a == [0; STACK_GROUP] {
                 continue;
             }
-            for (row, sum) in sums.iter_mut().enumerate() {
-                let pa = a.wrapping_mul(column.0[2 * row]) as i32 * *a as i32;
-                let pb = b.wrapping_mul(column.0[2 * row + 1]) as i32 * *b as i32;
-                *sum = sum.wrapping_add(pa + pb);
+            for (sum, w) in sums.iter_mut().zip(column.0.as_chunks::<STACK_GROUP>().0) {
+                *sum += (0..STACK_GROUP).map(|k| a[k] as i32 * w[k] as i32).sum::<i32>();
             }
         }
         sums
     }
 
-    /// [`Self::stack_chunk_scalar`] with AVX2: clamp 16 values at once, find the nonzero pairs as
-    /// positive 32-bit lanes, and add each one's column with `mullo` and `madd` to the 16 row sums
-    /// held in two registers.
+    /// [`Self::stack_first_layer_scalar`] with AVX2, in two passes. First, over blocks of 32
+    /// values: clamp, square and round by `mulhrs(c, c << 6) = (64 c^2 + 2^14) >> 15` (the scalar
+    /// `(c^2 + 256) >> 9`), pack to u8, and append the nonzero groups (positive 32-bit lanes, every
+    /// byte is at most 127) to a list without branches through [`STACK_NONZERO_LANES`]. Then, over
+    /// that list two groups at a time in separate sums: four activations broadcast, `maddubs`
+    /// against the i8 column (pairs summed in 16 bits, at most `2 * 127 * 128`, no saturation) and
+    /// `madd` by 1, rows 0-7 and 8-15 in two registers.
     ///
     /// # Safety
     /// The CPU must support AVX2.
     #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
     #[target_feature(enable = "avx2")]
-    unsafe fn stack_chunk_avx2(acc: &[i16; SCRELU_CHUNK], columns: &[StackColumn; STACK_CHUNK_PAIRS]) -> [i32; NNUE_STACK_L1] {
+    unsafe fn stack_first_layer_avx2(
+        us: &[i16; NNUE_HIDDEN_SIZE],
+        them: &[i16; NNUE_HIDDEN_SIZE],
+        columns: &[StackColumn; STACK_GROUPS],
+    ) -> [i32; NNUE_STACK_L1] {
         use std::arch::x86_64::*;
-        const _: () = assert!(NNUE_STACK_L1 == 16, "two registers of eight rows");
+        use std::mem::MaybeUninit;
+        const _: () = assert!(NNUE_STACK_L1 == 16 && STACK_GROUP == 4, "two registers of eight rows of four");
+        const _: () = assert!(STACK_ACTIVATION_SHIFT == 9, "mulhrs by c << 6 divides by 512");
+        const _: () = assert!(STACK_GROUPS <= u16::MAX as usize);
         let zero = _mm256_setzero_si256();
         let ceiling = _mm256_set1_epi16(NNUE_QA as i16);
-        let (mut low, mut high) = (zero, zero);
-        let mut pairs = [0i32; 8];
-        for (block, values) in acc.as_chunks::<16>().0.iter().enumerate() {
-            // SAFETY: `values` is 16 i16 = 32 bytes; unaligned load.
-            let v = unsafe { _mm256_loadu_si256(values.as_ptr() as *const __m256i) };
-            let clamped = _mm256_min_epi16(_mm256_max_epi16(v, zero), ceiling);
-            // Both halves of a 32-bit lane are in [0, QA], so the lane is positive iff one is nonzero.
-            let mut mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(clamped, zero))) as u32;
-            if mask == 0 {
-                continue;
+        let square = |v: __m256i| {
+            let c = _mm256_min_epi16(_mm256_max_epi16(v, zero), ceiling);
+            _mm256_mulhrs_epi16(c, _mm256_slli_epi16::<6>(c))
+        };
+
+        // Pass 1. Written before read, so neither buffer needs zeroing: all of `groups`, and
+        // `nonzero` below `count`.
+        let mut groups = MaybeUninit::<[i32; STACK_GROUPS]>::uninit();
+        let mut nonzero = MaybeUninit::<[u16; STACK_GROUPS]>::uninit();
+        let (groups, nonzero) = (groups.as_mut_ptr() as *mut i32, nonzero.as_mut_ptr() as *mut u16);
+        let mut count = 0usize;
+        let mut base = _mm_setzero_si128();
+        let eight = _mm_set1_epi16(8);
+        let blocks = us.as_chunks::<32>().0.iter().chain(them.as_chunks::<32>().0);
+        for (block, values) in blocks.enumerate() {
+            // SAFETY: `values` is 32 i16 = two unaligned 32-byte loads; block `block` covers groups
+            // `8 * block ..` of the `STACK_GROUPS` in `groups`; `count <= 8 * block`, so the eight
+            // indices stored at `count` stay inside `nonzero`; the table row is 16 bytes.
+            unsafe {
+                let (low, high) =
+                    (_mm256_loadu_si256(values.as_ptr() as *const __m256i), _mm256_loadu_si256(values.as_ptr().add(16) as *const __m256i));
+                // `packus` interleaves the 128-bit lanes of its inputs; the permute restores value order.
+                let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(square(low), square(high)));
+                _mm256_storeu_si256(groups.add(block * 8) as *mut __m256i, packed);
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(packed, zero))) as usize;
+                let lanes = _mm_loadu_si128(STACK_NONZERO_LANES[mask].as_ptr() as *const __m128i);
+                _mm_storeu_si128(nonzero.add(count) as *mut __m128i, _mm_add_epi16(base, lanes));
+                count += mask.count_ones() as usize;
             }
-            // SAFETY: `pairs` is 8 i32 = 32 bytes.
-            unsafe { _mm256_storeu_si256(pairs.as_mut_ptr() as *mut __m256i, clamped) };
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let pair = _mm256_set1_epi32(pairs[lane]);
-                let column = columns[block * 8 + lane].0.as_ptr() as *const __m256i;
-                // SAFETY: a `StackColumn` is 64 bytes on a 64-byte boundary: two aligned loads.
-                let (w0, w1) = unsafe { (_mm256_load_si256(column), _mm256_load_si256(column.add(1))) };
-                low = _mm256_add_epi32(low, _mm256_madd_epi16(_mm256_mullo_epi16(w0, pair), pair));
-                high = _mm256_add_epi32(high, _mm256_madd_epi16(_mm256_mullo_epi16(w1, pair), pair));
+            base = _mm_add_epi16(base, eight);
+        }
+
+        // Pass 2.
+        let ones = _mm256_set1_epi16(1);
+        let product = |i: usize| {
+            // SAFETY: `i < count`: the index was written in pass 1 and is below `STACK_GROUPS`, its
+            // group was written in pass 1, and a `StackColumn` is 64 bytes on a 64-byte boundary.
+            unsafe {
+                let group = *nonzero.add(i) as usize;
+                let a = _mm256_set1_epi32(*groups.add(group));
+                let column = columns.get_unchecked(group).0.as_ptr() as *const __m256i;
+                let (w0, w1) = (_mm256_load_si256(column), _mm256_load_si256(column.add(1)));
+                (_mm256_madd_epi16(_mm256_maddubs_epi16(a, w0), ones), _mm256_madd_epi16(_mm256_maddubs_epi16(a, w1), ones))
             }
+        };
+        let (mut low_a, mut high_a, mut low_b, mut high_b) = (zero, zero, zero, zero);
+        let mut i = 0;
+        while i + 1 < count {
+            let (l, h) = product(i);
+            low_a = _mm256_add_epi32(low_a, l);
+            high_a = _mm256_add_epi32(high_a, h);
+            let (l, h) = product(i + 1);
+            low_b = _mm256_add_epi32(low_b, l);
+            high_b = _mm256_add_epi32(high_b, h);
+            i += 2;
+        }
+        if i < count {
+            let (l, h) = product(i);
+            low_a = _mm256_add_epi32(low_a, l);
+            high_a = _mm256_add_epi32(high_a, h);
         }
         let mut sums = [0i32; NNUE_STACK_L1];
         // SAFETY: `sums` is 16 i32 = two 32-byte stores.
         unsafe {
-            _mm256_storeu_si256(sums.as_mut_ptr() as *mut __m256i, low);
-            _mm256_storeu_si256(sums.as_mut_ptr().add(8) as *mut __m256i, high);
+            _mm256_storeu_si256(sums.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(low_a, low_b));
+            _mm256_storeu_si256(sums.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(high_a, high_b));
         }
         sums
     }
@@ -1312,10 +1382,14 @@ impl NNUEService {
         output
     }
 
+    /// Roadmap 9.5: the stack of `bucket`, in centipawns for the side to move. The first layer takes
+    /// the 8-bit integer dot products of [`Self::stack_first_layer`], scaled to the trainer's floats;
+    /// the rest follows the trainer in f32. The result is truncated towards zero like the integer
+    /// output layer and clamped symmetrically.
     #[cfg(feature = "layer-stack")]
     #[inline(always)]
     fn stack_output(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> i16 {
-        const DOT_SCALE: f32 = 1.0 / (NNUE_QA * NNUE_QA * NNUE_QB) as f32;
+        const DOT_SCALE: f32 = (1 << STACK_ACTIVATION_SHIFT) as f32 / (NNUE_QA * NNUE_QA * NNUE_QB) as f32;
         let stack = &net.stacks[bucket];
         let dots = Self::stack_first_layer(net, bucket, us, them);
         let first: [f32; NNUE_STACK_L1] =
@@ -1394,16 +1468,28 @@ mod tests {
     }
 
     /// The fast path multiplies `clamp(v) * w` in 16 bits, which is exact only while
-    /// `255 * |w| <= i16::MAX`: a net with an output weight of 128 loads, one of 129 does not.
+    /// `255 * |w| <= i16::MAX`: a net with an output weight of 128 loads, one of 129 does not. The
+    /// 8-bit first stack layer accepts 127 at most.
     #[test]
     fn a_net_whose_output_weights_overflow_the_16_bit_product_is_rejected() {
-        assert!(NNUENetwork::load_from_bytes(&embedded_net_with_output_weight(128)).is_ok());
+        let largest = if NNUE_LAYER_STACK { 127 } else { 128 };
+        assert!(NNUENetwork::load_from_bytes(&embedded_net_with_output_weight(largest)).is_ok());
         assert!(NNUENetwork::load_from_bytes(&embedded_net_with_output_weight(-128)).is_ok());
         for bad in [129, -129, i16::MAX, i16::MIN] {
             let err = NNUENetwork::load_from_bytes(&embedded_net_with_output_weight(bad)).err()
                 .unwrap_or_else(|| panic!("output weight {bad} must be rejected"));
             assert!(err.contains("output weight"), "unexpected error: {err}");
         }
+    }
+
+    /// Roadmap 9.5b B3: a first stack layer weight of 128 fits the 16-bit product but not the i8 of
+    /// the 8-bit layer, so the stack build refuses it.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn a_stack_weight_beyond_i8_is_rejected() {
+        let err = NNUENetwork::load_from_bytes(&embedded_net_with_output_weight(128)).err()
+            .expect("a stack weight of 128 must be rejected");
+        assert!(err.contains("8-bit"), "unexpected error: {err}");
     }
 
     /// The 16-bit product SCReLU equals `clamp(v)^2 * w` in 64 bits for every accumulator value
@@ -1522,7 +1608,7 @@ mod tests {
         for row in net.output_weights.iter_mut() {
             for half in row.iter_mut() {
                 for w in half.iter_mut() {
-                    *w = (next() % 257) as i16 - 128;
+                    *w = (next() % 256) as i16 - 128;
                 }
             }
         }
@@ -1539,14 +1625,21 @@ mod tests {
         net
     }
 
-    /// The stack in f64 straight from the trainer's formula, in centipawns for the side to move.
+    /// The 8-bit first-layer dot product of one row in 64 bits: `round(clamp(v)^2 / 512) * w`.
+    #[cfg(feature = "layer-stack")]
+    fn stack_dot_reference(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
+        acc.iter().zip(weights).map(|(&v, &w)| stack_activation(v) as i64 * w as i64).sum()
+    }
+
+    /// The stack in f64 from the trainer's formula on the engine's 8-bit first-layer activations,
+    /// in centipawns for the side to move.
     #[cfg(feature = "layer-stack")]
     fn stack_reference(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> f64 {
         let screlu = |x: f64| x.clamp(0.0, 1.0).powi(2);
         let stack = &net.stacks[bucket];
         let first: Vec<f64> = (0..NNUE_STACK_L1).map(|n| {
             let [uw, tw] = &net.output_weights[bucket * NNUE_STACK_L1 + n];
-            let dot = screlu_dot_reference(us, uw) + screlu_dot_reference(them, tw);
+            let dot = (stack_dot_reference(us, uw) + stack_dot_reference(them, tw)) << STACK_ACTIVATION_SHIFT;
             screlu(dot as f64 / (NNUE_QA * NNUE_QA * NNUE_QB) as f64 + stack.l1_biases[n] as f64)
         }).collect();
         let mut out = stack.l3_bias as f64;
@@ -1593,9 +1686,10 @@ mod tests {
         assert_eq!(checked, 4 * 20 * NNUE_OUTPUT_BUCKETS);
     }
 
-    /// Roadmap 9.5b: the sparse first stack layer (only nonzero pairs of the clamped accumulator,
-    /// weights by pair) gives exactly the row-by-row SCReLU dot products, scalar and AVX2 alike, for
-    /// every bucket and accumulators of every value class.
+    /// Roadmap 9.5b B3: the sparse 8-bit first stack layer (only nonzero groups of four
+    /// activations, i8 weights by group) gives exactly the row-by-row 8-bit dot products, scalar and
+    /// AVX2 alike, for every bucket and accumulators of every value class; and it stays within
+    /// rounding of the exact SCReLU products: `|512 a - c^2| <= 256` per value.
     #[test]
     #[cfg(feature = "layer-stack")]
     fn the_sparse_first_layer_equals_the_row_by_row_dot_products() {
@@ -1612,7 +1706,7 @@ mod tests {
             |_| 0,                                                        // all zero
             |_| NNUE_QA as i16,                                           // saturated
             |r| if r % 2 == 0 { i16::MAX } else { i16::MIN },             // extremes
-            |r| [-1, 0, 1, 254, 255, 256][(r % 6) as usize],              // clamp edges
+            |r| [-1, 0, 1, 15, 16, 254, 255, 256][(r % 8) as usize],      // clamp and rounding edges
         ];
         let mut checked = 0;
         for seed in 1..=3u64 {
@@ -1625,17 +1719,23 @@ mod tests {
                         *v = class(next());
                     }
                     for bucket in 0..NNUE_OUTPUT_BUCKETS {
-                        let expected: [i64; NNUE_STACK_L1] = std::array::from_fn(|n| {
+                        let columns: &[StackColumn; STACK_GROUPS] =
+                            net.stack_columns[bucket * STACK_GROUPS..(bucket + 1) * STACK_GROUPS].try_into().unwrap();
+                        let expected: [i32; NNUE_STACK_L1] = std::array::from_fn(|n| {
                             let [uw, tw] = &net.output_weights[bucket * NNUE_STACK_L1 + n];
-                            screlu_dot_reference(&us, uw) + screlu_dot_reference(&them, tw)
+                            let dot = stack_dot_reference(&us, uw) + stack_dot_reference(&them, tw);
+                            let exact = screlu_dot_reference(&us, uw) + screlu_dot_reference(&them, tw);
+                            let weight_sum: i64 = uw.iter().chain(tw).map(|w| (*w as i64).abs()).sum();
+                            assert!(((dot << STACK_ACTIVATION_SHIFT) - exact).abs() <= 256 * weight_sum, "rounding bound, row {n}");
+                            dot as i32
                         });
                         assert_eq!(NNUEService::stack_first_layer(&net, bucket, &us, &them), expected, "bucket {bucket}");
-                        assert_eq!(NNUEService::stack_first_layer_with(&net, bucket, &us, &them, NNUEService::stack_chunk_scalar), expected, "scalar, bucket {bucket}");
+                        assert_eq!(NNUEService::stack_first_layer_scalar(&us, &them, columns), expected, "scalar, bucket {bucket}");
                         #[cfg(target_arch = "x86_64")]
                         if std::arch::is_x86_feature_detected!("avx2") {
                             // SAFETY: AVX2 is available on this CPU.
-                            let avx2 = |acc: &[i16; SCRELU_CHUNK], cols: &[StackColumn; STACK_CHUNK_PAIRS]| unsafe { NNUEService::stack_chunk_avx2(acc, cols) };
-                            assert_eq!(NNUEService::stack_first_layer_with(&net, bucket, &us, &them, avx2), expected, "avx2, bucket {bucket}");
+                            let rows = unsafe { NNUEService::stack_first_layer_avx2(&us, &them, columns) };
+                            assert_eq!(rows, expected, "avx2, bucket {bucket}");
                         }
                         checked += 1;
                     }
@@ -1643,6 +1743,19 @@ mod tests {
             }
         }
         assert_eq!(checked, 3 * 6 * 4 * NNUE_OUTPUT_BUCKETS);
+    }
+
+    /// The 8-bit activation rounds `c^2 / 512` to the nearest integer and tops out at 127.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_stack_activation_rounds_the_square_to_seven_bits() {
+        for v in i16::MIN..=i16::MAX {
+            let c = (v.clamp(0, NNUE_QA as i16)) as f64;
+            let a = stack_activation(v);
+            assert!(a <= 127);
+            assert!((a as f64 - c * c / 512.0).abs() <= 0.5, "v {v}: {a}");
+        }
+        assert_eq!((stack_activation(15), stack_activation(16), stack_activation(255)), (0, 1, 127));
     }
 
     /// Roadmap 9.5b B4: the f32 layers after the first, run as 16 vector updates of all 32 second-
@@ -1692,7 +1805,7 @@ mod tests {
         for sign in [1i16, -1] {
             let mut net = NNUENetwork::new_empty();
             for row in net.output_weights.iter_mut() {
-                *row = [[128 * sign; NNUE_HIDDEN_SIZE]; 2];
+                *row = [[127 * sign; NNUE_HIDDEN_SIZE]; 2];
             }
             for stack in net.stacks.iter_mut() {
                 stack.l2_weights = [[1.0; NNUE_STACK_L2]; NNUE_STACK_L1];
