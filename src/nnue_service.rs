@@ -179,6 +179,21 @@ impl LayerStack {
     const FLOATS: usize = NNUE_STACK_L1 + NNUE_STACK_L2 * NNUE_STACK_L1 + NNUE_STACK_L2 + NNUE_STACK_L2 + 1;
 }
 
+/// Pairs of hidden neurons per 32-bit partial sum of the sparse first stack layer.
+#[cfg(feature = "layer-stack")]
+const STACK_CHUNK_PAIRS: usize = SCRELU_CHUNK / 2;
+
+/// One pair of hidden neurons' first-stack-layer weights for all `NNUE_STACK_L1` rows of a bucket,
+/// row-interleaved `[row 0 a, row 0 b, row 1 a, row 1 b, ..]` (roadmap 9.5b): a nonzero pair of the
+/// clamped accumulator adds this one cache line to all rows at once.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C, align(64))]
+pub struct StackColumn(pub [i16; 2 * NNUE_STACK_L1]);
+
+impl StackColumn {
+    const ZERO: Self = Self([0; 2 * NNUE_STACK_L1]);
+}
+
 /// The trainer's SCReLU on a float: `clamp(x, 0, 1)^2`.
 #[cfg(feature = "layer-stack")]
 #[inline(always)]
@@ -229,6 +244,10 @@ pub struct NNUENetwork {
     pub output_biases: Box<[i16; NNUE_OUTPUT_BUCKETS]>,
     /// With `layer-stack`, the floating-point rest of every bucket's stack; empty otherwise.
     pub stacks: Vec<LayerStack>,
+    /// With `layer-stack`, `output_weights` by pair of hidden neurons for the sparse first layer,
+    /// index `(bucket * 2 + half) * NNUE_HIDDEN_SIZE / 2 + pair`; empty otherwise. Derived from
+    /// `output_weights` by [`Self::rebuild_stack_columns`].
+    pub stack_columns: Vec<StackColumn>,
     pub loaded: bool,
 }
 
@@ -255,7 +274,32 @@ impl NNUENetwork {
             output_weights: zeroed_aligned_box(),
             output_biases: Box::new([0i16; NNUE_OUTPUT_BUCKETS]),
             stacks: if NNUE_LAYER_STACK { vec![LayerStack::ZERO; NNUE_OUTPUT_BUCKETS] } else { Vec::new() },
+            stack_columns: if NNUE_LAYER_STACK {
+                vec![StackColumn::ZERO; NNUE_OUTPUT_BUCKETS * NNUE_HIDDEN_SIZE]
+            } else {
+                Vec::new()
+            },
             loaded: false,
+        }
+    }
+
+    /// Rebuilds [`Self::stack_columns`] from `output_weights`; a no-op without `layer-stack`.
+    pub fn rebuild_stack_columns(&mut self) {
+        if !NNUE_LAYER_STACK {
+            return;
+        }
+        let pairs = NNUE_HIDDEN_SIZE / 2;
+        for bucket in 0..NNUE_OUTPUT_BUCKETS {
+            for half in 0..2 {
+                for pair in 0..pairs {
+                    let column = &mut self.stack_columns[(bucket * 2 + half) * pairs + pair].0;
+                    for row in 0..NNUE_STACK_L1 {
+                        let weights = &self.output_weights[bucket * NNUE_STACK_L1 + row][half];
+                        column[2 * row] = weights[2 * pair];
+                        column[2 * row + 1] = weights[2 * pair + 1];
+                    }
+                }
+            }
         }
     }
 
@@ -331,6 +375,7 @@ impl NNUENetwork {
             ));
         }
 
+        net.rebuild_stack_columns();
         net.loaded = true;
         Ok(net)
     }
@@ -723,7 +768,7 @@ impl NNUEService {
     /// perspective of 512 saturated neurons already exceeds 32 bits. With AVX2 the 256-bit kernel
     /// [`Self::screlu_dot_avx2`] (the auto-vectorised loop runs at 128 bits only), otherwise
     /// [`Self::screlu_dot_scalar`]; both give the exact formula's value.
-    #[cfg(not(feature = "hidden256"))]
+    #[cfg(not(any(feature = "hidden256", feature = "layer-stack")))]
     #[inline(always)]
     fn screlu_dot(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -739,7 +784,7 @@ impl NNUEService {
 
     /// The portable 512-neuron dot product: 32-bit chunks of `SCRELU_CHUNK` neurons, each exact as
     /// in the 256-neuron code, summed in 64 bits.
-    #[cfg(all(not(feature = "hidden256"), any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
+    #[cfg(all(not(any(feature = "hidden256", feature = "layer-stack")), any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
     fn screlu_dot_scalar(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
         let (acc_chunks, _) = acc.as_chunks::<SCRELU_CHUNK>();
         let (weight_chunks, _) = weights.as_chunks::<SCRELU_CHUNK>();
@@ -763,7 +808,7 @@ impl NNUEService {
     ///
     /// # Safety
     /// The CPU must support AVX2.
-    #[cfg(all(not(feature = "hidden256"), target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[cfg(all(not(any(feature = "hidden256", feature = "layer-stack")), target_arch = "x86_64", any(test, target_feature = "avx2")))]
     #[target_feature(enable = "avx2")]
     unsafe fn screlu_dot_avx2(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE]) -> i64 {
         use std::arch::x86_64::*;
@@ -1131,18 +1176,127 @@ impl NNUEService {
     /// the exact integer SCReLU dot products of the output neuron it replaces (`screlu_dot`, values at
     /// `QA * QA * QB`), scaled to the trainer's floats; the rest follows the trainer in f32. The
     /// result is truncated towards zero like the integer output layer and clamped symmetrically.
+    /// The first stack layer's integer dot products, `sum clamp(v)^2 * w` over both perspectives for
+    /// every row of `bucket`, exactly as `screlu_dot` row by row would give them (roadmap 9.5b).
+    #[cfg(feature = "layer-stack")]
+    #[inline(always)]
+    fn stack_first_layer(
+        net: &NNUENetwork,
+        bucket: usize,
+        us: &[i16; NNUE_HIDDEN_SIZE],
+        them: &[i16; NNUE_HIDDEN_SIZE],
+    ) -> [i64; NNUE_STACK_L1] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            // SAFETY: the binary is built for AVX2.
+            Self::stack_first_layer_with(net, bucket, us, them, |acc, cols| unsafe { Self::stack_chunk_avx2(acc, cols) })
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            Self::stack_first_layer_with(net, bucket, us, them, Self::stack_chunk_scalar)
+        }
+    }
+
+    /// [`Self::stack_first_layer`] with the chunk kernel given: each `SCRELU_CHUNK` of a perspective
+    /// is summed in 32 bits (exact, see the assertion at `SCRELU_CHUNK`), the chunks in 64.
+    #[cfg(feature = "layer-stack")]
+    #[inline(always)]
+    fn stack_first_layer_with(
+        net: &NNUENetwork,
+        bucket: usize,
+        us: &[i16; NNUE_HIDDEN_SIZE],
+        them: &[i16; NNUE_HIDDEN_SIZE],
+        chunk: impl Fn(&[i16; SCRELU_CHUNK], &[StackColumn; STACK_CHUNK_PAIRS]) -> [i32; NNUE_STACK_L1],
+    ) -> [i64; NNUE_STACK_L1] {
+        let pairs = NNUE_HIDDEN_SIZE / 2;
+        let mut total = [0i64; NNUE_STACK_L1];
+        for (half, acc) in [us, them].into_iter().enumerate() {
+            let start = (bucket * 2 + half) * pairs;
+            let (columns, _) = net.stack_columns[start..start + pairs].as_chunks::<STACK_CHUNK_PAIRS>();
+            let (values, _) = acc.as_chunks::<SCRELU_CHUNK>();
+            for (values, columns) in values.iter().zip(columns) {
+                for (sum, part) in total.iter_mut().zip(chunk(values, columns)) {
+                    *sum += part as i64;
+                }
+            }
+        }
+        total
+    }
+
+    /// One chunk of the sparse first stack layer, portable: every pair of clamped values with a
+    /// nonzero member adds `c * (c * w)` (the inner product in 16 bits, exact for |w| <= 128) to all
+    /// rows.
+    #[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
+    fn stack_chunk_scalar(acc: &[i16; SCRELU_CHUNK], columns: &[StackColumn; STACK_CHUNK_PAIRS]) -> [i32; NNUE_STACK_L1] {
+        let mut sums = [0i32; NNUE_STACK_L1];
+        for ([a, b], column) in acc.as_chunks::<2>().0.iter().zip(columns) {
+            let (a, b) = (a.clamp(&0, &(NNUE_QA as i16)), b.clamp(&0, &(NNUE_QA as i16)));
+            if *a == 0 && *b == 0 {
+                continue;
+            }
+            for (row, sum) in sums.iter_mut().enumerate() {
+                let pa = a.wrapping_mul(column.0[2 * row]) as i32 * *a as i32;
+                let pb = b.wrapping_mul(column.0[2 * row + 1]) as i32 * *b as i32;
+                *sum = sum.wrapping_add(pa + pb);
+            }
+        }
+        sums
+    }
+
+    /// [`Self::stack_chunk_scalar`] with AVX2: clamp 16 values at once, find the nonzero pairs as
+    /// positive 32-bit lanes, and add each one's column with `mullo` and `madd` to the 16 row sums
+    /// held in two registers.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stack_chunk_avx2(acc: &[i16; SCRELU_CHUNK], columns: &[StackColumn; STACK_CHUNK_PAIRS]) -> [i32; NNUE_STACK_L1] {
+        use std::arch::x86_64::*;
+        const _: () = assert!(NNUE_STACK_L1 == 16, "two registers of eight rows");
+        let zero = _mm256_setzero_si256();
+        let ceiling = _mm256_set1_epi16(NNUE_QA as i16);
+        let (mut low, mut high) = (zero, zero);
+        let mut pairs = [0i32; 8];
+        for (block, values) in acc.as_chunks::<16>().0.iter().enumerate() {
+            // SAFETY: `values` is 16 i16 = 32 bytes; unaligned load.
+            let v = unsafe { _mm256_loadu_si256(values.as_ptr() as *const __m256i) };
+            let clamped = _mm256_min_epi16(_mm256_max_epi16(v, zero), ceiling);
+            // Both halves of a 32-bit lane are in [0, QA], so the lane is positive iff one is nonzero.
+            let mut mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(clamped, zero))) as u32;
+            if mask == 0 {
+                continue;
+            }
+            // SAFETY: `pairs` is 8 i32 = 32 bytes.
+            unsafe { _mm256_storeu_si256(pairs.as_mut_ptr() as *mut __m256i, clamped) };
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let pair = _mm256_set1_epi32(pairs[lane]);
+                let column = columns[block * 8 + lane].0.as_ptr() as *const __m256i;
+                // SAFETY: a `StackColumn` is 64 bytes on a 64-byte boundary: two aligned loads.
+                let (w0, w1) = unsafe { (_mm256_load_si256(column), _mm256_load_si256(column.add(1))) };
+                low = _mm256_add_epi32(low, _mm256_madd_epi16(_mm256_mullo_epi16(w0, pair), pair));
+                high = _mm256_add_epi32(high, _mm256_madd_epi16(_mm256_mullo_epi16(w1, pair), pair));
+            }
+        }
+        let mut sums = [0i32; NNUE_STACK_L1];
+        // SAFETY: `sums` is 16 i32 = two 32-byte stores.
+        unsafe {
+            _mm256_storeu_si256(sums.as_mut_ptr() as *mut __m256i, low);
+            _mm256_storeu_si256(sums.as_mut_ptr().add(8) as *mut __m256i, high);
+        }
+        sums
+    }
+
     #[cfg(feature = "layer-stack")]
     #[inline(always)]
     fn stack_output(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> i16 {
         const DOT_SCALE: f32 = 1.0 / (NNUE_QA * NNUE_QA * NNUE_QB) as f32;
         let stack = &net.stacks[bucket];
-        let rows = &net.output_weights[bucket * NNUE_STACK_L1..(bucket + 1) * NNUE_STACK_L1];
-
-        let mut first = [0.0f32; NNUE_STACK_L1];
-        for (neuron, [us_weights, them_weights]) in rows.iter().enumerate() {
-            let dot = Self::screlu_dot(us, us_weights) + Self::screlu_dot(them, them_weights);
-            first[neuron] = screlu_f32(dot as f32 * DOT_SCALE + stack.l1_biases[neuron]);
-        }
+        let dots = Self::stack_first_layer(net, bucket, us, them);
+        let first: [f32; NNUE_STACK_L1] =
+            std::array::from_fn(|neuron| screlu_f32(dots[neuron] as f32 * DOT_SCALE + stack.l1_biases[neuron]));
 
         let mut output = stack.l3_bias;
         for neuron in 0..NNUE_STACK_L2 {
@@ -1241,6 +1395,7 @@ mod tests {
     /// The 16-bit product SCReLU equals `clamp(v)^2 * w` in 64 bits for every accumulator value
     /// class - below 0, the clamp bounds, above 255, the i16 extremes - and the weight bounds.
     #[test]
+    #[cfg(not(feature = "layer-stack"))]
     fn the_screlu_dot_equals_the_exact_reference() {
         let mut state = 0x5EED_5C2E_u64;
         let mut next = || {
@@ -1275,7 +1430,7 @@ mod tests {
 
     /// The portable and, where the CPU has it, the AVX2 dot product both give `expected`, whichever
     /// of them the build dispatches to.
-    #[cfg(not(feature = "hidden256"))]
+    #[cfg(not(any(feature = "hidden256", feature = "layer-stack")))]
     fn check_screlu_dot_kernels(acc: &[i16; NNUE_HIDDEN_SIZE], weights: &[i16; NNUE_HIDDEN_SIZE], expected: i64) {
         assert_eq!(NNUEService::screlu_dot_scalar(acc, weights), expected, "scalar");
         #[cfg(target_arch = "x86_64")]
@@ -1365,6 +1520,7 @@ mod tests {
             stack.l3_weights.iter_mut().for_each(|w| *w = float() * 2.0);
             stack.l3_bias = float();
         }
+        net.rebuild_stack_columns();
         net.loaded = true;
         net
     }
@@ -1421,6 +1577,58 @@ mod tests {
         assert_eq!(checked, 4 * 20 * NNUE_OUTPUT_BUCKETS);
     }
 
+    /// Roadmap 9.5b: the sparse first stack layer (only nonzero pairs of the clamped accumulator,
+    /// weights by pair) gives exactly the row-by-row SCReLU dot products, scalar and AVX2 alike, for
+    /// every bucket and accumulators of every value class.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_sparse_first_layer_equals_the_row_by_row_dot_products() {
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let classes: [fn(u64) -> i16; 6] = [
+            |r| (r % 400) as i16 - 100,                                   // mixed
+            |r| if r % 5 == 0 { (r % 300) as i16 } else { -((r % 50) as i16) }, // 80 % zero
+            |_| 0,                                                        // all zero
+            |_| NNUE_QA as i16,                                           // saturated
+            |r| if r % 2 == 0 { i16::MAX } else { i16::MIN },             // extremes
+            |r| [-1, 0, 1, 254, 255, 256][(r % 6) as usize],              // clamp edges
+        ];
+        let mut checked = 0;
+        for seed in 1..=3u64 {
+            let net = random_layer_stack_network(seed * 0x5DEE_CE66_D1CE);
+            for class in classes {
+                for _ in 0..4 {
+                    let mut us = [0i16; NNUE_HIDDEN_SIZE];
+                    let mut them = [0i16; NNUE_HIDDEN_SIZE];
+                    for v in us.iter_mut().chain(them.iter_mut()) {
+                        *v = class(next());
+                    }
+                    for bucket in 0..NNUE_OUTPUT_BUCKETS {
+                        let expected: [i64; NNUE_STACK_L1] = std::array::from_fn(|n| {
+                            let [uw, tw] = &net.output_weights[bucket * NNUE_STACK_L1 + n];
+                            screlu_dot_reference(&us, uw) + screlu_dot_reference(&them, tw)
+                        });
+                        assert_eq!(NNUEService::stack_first_layer(&net, bucket, &us, &them), expected, "bucket {bucket}");
+                        assert_eq!(NNUEService::stack_first_layer_with(&net, bucket, &us, &them, NNUEService::stack_chunk_scalar), expected, "scalar, bucket {bucket}");
+                        #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx2") {
+                            // SAFETY: AVX2 is available on this CPU.
+                            let avx2 = |acc: &[i16; SCRELU_CHUNK], cols: &[StackColumn; STACK_CHUNK_PAIRS]| unsafe { NNUEService::stack_chunk_avx2(acc, cols) };
+                            assert_eq!(NNUEService::stack_first_layer_with(&net, bucket, &us, &them, avx2), expected, "avx2, bucket {bucket}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 6 * 4 * NNUE_OUTPUT_BUCKETS);
+    }
+
     /// Saturated accumulators and weights at the bound clamp every first-layer neuron at 1; an output
     /// far beyond the i16 range is clamped to `+-i16::MAX` and negates for Black without overflow.
     #[test]
@@ -1442,6 +1650,7 @@ mod tests {
                 stack.l2_weights = [[1.0; NNUE_STACK_L1]; NNUE_STACK_L2];
                 stack.l3_weights = [1.0e6 * sign as f32; NNUE_STACK_L2];
             }
+            net.rebuild_stack_columns();
             net.loaded = true;
             // With negative first-layer weights every neuron is 0, so only the bias decides.
             if sign < 0 {
