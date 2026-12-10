@@ -270,3 +270,44 @@ fn nnue_compat_matches_the_trainer_reference() {
     );
     println!("{compared} positions, largest difference {worst:.1} cp");
 }
+
+/// Diagnostic for step 9.5b: how sparse the clamped accumulator is that feeds the first stack
+/// layer, and how large the first-layer weights are. Prints a table, asserts nothing.
+#[test]
+#[ignore = "diagnostic; needs NNUE_TEST_NET and NNUE_SPARSITY_DATA (lines `fen | cp | wdl`)"]
+fn report_activation_sparsity() {
+    use crate::nnue_service::NNUE_HIDDEN_SIZE;
+    let path = std::env::var("NNUE_SPARSITY_DATA").expect("NNUE_SPARSITY_DATA is not set");
+    let limit: usize = std::env::var("NNUE_SPARSITY_POSITIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let net = test_net();
+    let data = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+
+    let (mut values, mut zero, mut saturated, mut pairs, mut zero_pairs, mut quads, mut zero_quads) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut positions = 0;
+    for line in data.lines().take(limit) {
+        let fen = line.split('|').next().unwrap().trim();
+        let acc = NNUEService::compute_accumulator(&FenService.set_fen(fen), &net);
+        for half in [&acc.white, &acc.black] {
+            for v in half.iter() {
+                values += 1;
+                zero += (*v <= 0) as u64;
+                saturated += (*v >= 255) as u64;
+            }
+            for p in half.as_chunks::<2>().0 {
+                pairs += 1;
+                zero_pairs += p.iter().all(|v| *v <= 0) as u64;
+            }
+            for q in half.as_chunks::<4>().0 {
+                quads += 1;
+                zero_quads += q.iter().all(|v| *v <= 0) as u64;
+            }
+        }
+        positions += 1;
+    }
+    let max_weight = net.output_weights.iter().flatten().flatten().map(|w| w.unsigned_abs()).max().unwrap();
+    let pct = |a: u64, b: u64| 100.0 * a as f64 / b as f64;
+    println!("positions {positions}, hidden {NNUE_HIDDEN_SIZE} per perspective");
+    println!("zero values  {:.1} %   saturated (>= 255) {:.1} %", pct(zero, values), pct(saturated, values));
+    println!("zero pairs   {:.1} %   zero groups of 4 {:.1} %", pct(zero_pairs, pairs), pct(zero_quads, quads));
+    println!("largest |first-layer weight| {max_weight} (i8 range would need <= 127 after rescaling)");
+}
