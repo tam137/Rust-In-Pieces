@@ -6,10 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
-## [Unreleased]
+## [V0.63.0-NNUE] - 2026-12-11
 
-- **`rip-datagen` 1.3.0:** scores with the net of v0.62.0-NNUE (`r9mixh512w02`); generator unchanged
-  otherwise. A new embedded net now always raises the generator's minor version.
+- **Net `r10mixh512w02`**: same architecture as `r9mixh512w02` (2×512, WDL 0.2, 8 output buckets, 240
+  superbatches), trained on **3.04 billion positions**: the 2.52 billion of v0.62.0 plus 0.52 billion new
+  self-play positions from `rip-datagen`. The engine names it as `info string NNUE net r10mixh512w02`.
+- **Against v0.62.0-NNUE: SPRT [0, 10] H1 after 1,753 games at 1s + 150ms, +13.1 Elo, paired 95% [+3.0, +23.3];
+  control at 10s + 1s: +4.2 Elo, [-7.4, +15.8]** over 1,000 games, no time losses. Smoke gauntlet at
+  1s + 100ms: 53.0% against v0.62.0-NNUE, 54.5% against v0.61.0-NNUE (100 games each).
+- Offline on the held-out test set (`rip-netcheck`, 2 million positions): WDL-0.5 error 30.69 against 30.83
+  for v0.62.0's net.
+- **AVX2 kernel for the 512-neuron SCReLU output dot product** (256-bit registers, `src/nnue_service.rs`):
+  bit-identical to the portable path, 3-5% less time per node; release build tree-identical to the measured
+  candidate (700 of 700 positions at depth 10).
+- New since v0.62.0-NNUE: **`rip-datagen` 1.3.0** scores with the net of v0.62.0-NNUE (`r9mixh512w02`);
+  a new embedded net now always raises the generator's minor version.
 
 ## [V0.62.0-NNUE] - 2026-12-08
 
