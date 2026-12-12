@@ -210,6 +210,15 @@ impl StackColumn {
     const ZERO: Self = Self([0; STACK_GROUP * NNUE_STACK_L1]);
 }
 
+/// AVX2 registers per [`StackColumn`]: eight rows of four i8 weights fill one 256-bit register, so
+/// one for 8 rows and two for 16.
+#[cfg(feature = "layer-stack")]
+const STACK_REGS: usize = NNUE_STACK_L1 / 8;
+#[cfg(feature = "layer-stack")]
+const _: () = assert!(NNUE_STACK_L1.is_multiple_of(8) && STACK_GROUP == 4, "registers of eight rows of four");
+#[cfg(feature = "layer-stack")]
+const _: () = assert!(size_of::<StackColumn>() == 32 * STACK_REGS, "a column is exactly its registers");
+
 /// For every 8-bit mask, the positions of its set bits in ascending order, padded with zeros: the
 /// AVX2 first stack layer appends a block's nonzero groups with one 16-byte store.
 #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
@@ -229,6 +238,19 @@ static STACK_NONZERO_LANES: [[u16; 8]; 256] = {
     }
     table
 };
+
+/// Whether the first stack layer may use AVX-512 VNNI on 256-bit registers (`vpdpbusd` on `ymm`):
+/// only in AVX2 builds, and only when this CPU reports both `avx512vnni` and `avx512vl`.
+fn stack_vnni_available() -> bool {
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        std::arch::is_x86_feature_detected!("avx512vnni") && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(all(feature = "layer-stack", target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        false
+    }
+}
 
 /// The first stack layer's activation of one accumulator value, `round(clamp(v, 0, QA)^2 / 512)`.
 #[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2")))))]
@@ -292,6 +314,9 @@ pub struct NNUENetwork {
     /// first layer, index `(bucket * 2 + half) * NNUE_HIDDEN_SIZE / 4 + group`; empty otherwise. Derived from
     /// `output_weights` by [`Self::rebuild_stack_columns`].
     pub stack_columns: Vec<StackColumn>,
+    /// With `layer-stack` on a CPU with AVX-512 VNNI (step 130 C1), the first stack layer sums with
+    /// `vpdpbusd` instead of `maddubs` + `madd` - the same integers. Chosen once per network.
+    pub stack_vnni: bool,
     pub loaded: bool,
 }
 
@@ -325,6 +350,7 @@ impl NNUENetwork {
             } else {
                 Vec::new()
             },
+            stack_vnni: NNUE_LAYER_STACK && stack_vnni_available(),
             loaded: false,
         }
     }
@@ -1244,8 +1270,13 @@ impl NNUEService {
             net.stack_columns[bucket * STACK_GROUPS..(bucket + 1) * STACK_GROUPS].try_into().unwrap();
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
-            // SAFETY: the binary is built for AVX2.
-            unsafe { Self::stack_first_layer_avx2(us, them, columns) }
+            if net.stack_vnni {
+                // SAFETY: `stack_vnni` is only set when the CPU reports AVX-512 VNNI and VL.
+                unsafe { Self::stack_first_layer_vnni(us, them, columns) }
+            } else {
+                // SAFETY: the binary is built for AVX2.
+                unsafe { Self::stack_first_layer_avx2(us, them, columns) }
+            }
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
@@ -1275,29 +1306,25 @@ impl NNUEService {
         sums
     }
 
-    /// [`Self::stack_first_layer_scalar`] with AVX2, in two passes. First, over blocks of 32
-    /// values: clamp, square and round by `mulhrs(c, c << 6) = (64 c^2 + 2^14) >> 15` (the scalar
-    /// `(c^2 + 256) >> 9`), pack to u8, and append the nonzero groups (positive 32-bit lanes, every
-    /// byte is at most 127) to a list without branches through [`STACK_NONZERO_LANES`]. Then, over
-    /// that list two groups at a time in separate sums: four activations broadcast, `maddubs`
-    /// against the i8 column (pairs summed in 16 bits, at most `2 * 127 * 128`, no saturation) and
-    /// `madd` by 1, eight rows per register (one register for 8 rows, two for 16).
+    /// Pass 1 of the AVX2 and VNNI first stack layer, over blocks of 32 values: clamp, square and
+    /// round by `mulhrs(c, c << 6) = (64 c^2 + 2^14) >> 15` (the scalar `(c^2 + 256) >> 9`), pack
+    /// to u8 into `groups` (one i32 of four activations per group), and append the indices of the
+    /// nonzero groups (positive 32-bit lanes, every byte is at most 127) to `nonzero` without
+    /// branches through [`STACK_NONZERO_LANES`]. Returns their number. Writes all of `groups` and
+    /// `nonzero` below the count, so neither buffer needs zeroing.
     ///
     /// # Safety
-    /// The CPU must support AVX2.
+    /// The CPU must support AVX2; `groups` and `nonzero` must hold `STACK_GROUPS` values each.
     #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
     #[target_feature(enable = "avx2")]
-    unsafe fn stack_first_layer_avx2(
+    #[inline]
+    unsafe fn stack_nonzero_groups_avx2(
         us: &[i16; NNUE_HIDDEN_SIZE],
         them: &[i16; NNUE_HIDDEN_SIZE],
-        columns: &[StackColumn; STACK_GROUPS],
-    ) -> [i32; NNUE_STACK_L1] {
+        groups: *mut i32,
+        nonzero: *mut u16,
+    ) -> usize {
         use std::arch::x86_64::*;
-        use std::mem::MaybeUninit;
-        // Eight rows of four i8 weights fill one 256-bit register: one register for 8 rows, two for 16.
-        const REGS: usize = NNUE_STACK_L1 / 8;
-        const _: () = assert!(NNUE_STACK_L1.is_multiple_of(8) && STACK_GROUP == 4, "registers of eight rows of four");
-        const _: () = assert!(size_of::<StackColumn>() == 32 * REGS, "a column is exactly its registers");
         const _: () = assert!(STACK_ACTIVATION_SHIFT == 9, "mulhrs by c << 6 divides by 512");
         const _: () = assert!(STACK_GROUPS <= u16::MAX as usize);
         let zero = _mm256_setzero_si256();
@@ -1306,12 +1333,6 @@ impl NNUEService {
             let c = _mm256_min_epi16(_mm256_max_epi16(v, zero), ceiling);
             _mm256_mulhrs_epi16(c, _mm256_slli_epi16::<6>(c))
         };
-
-        // Pass 1. Written before read, so neither buffer needs zeroing: all of `groups`, and
-        // `nonzero` below `count`.
-        let mut groups = MaybeUninit::<[i32; STACK_GROUPS]>::uninit();
-        let mut nonzero = MaybeUninit::<[u16; STACK_GROUPS]>::uninit();
-        let (groups, nonzero) = (groups.as_mut_ptr() as *mut i32, nonzero.as_mut_ptr() as *mut u16);
         let mut count = 0usize;
         let mut base = _mm_setzero_si128();
         let eight = _mm_set1_epi16(8);
@@ -1334,26 +1355,43 @@ impl NNUEService {
             base = _mm_add_epi16(base, eight);
         }
 
-        // Pass 2.
+        count
+    }
+
+    /// [`Self::stack_first_layer_scalar`] with AVX2: pass 1 by [`Self::stack_nonzero_groups_avx2`],
+    /// then over the nonzero groups two at a time in separate sums: four activations broadcast,
+    /// `maddubs` against the i8 column (pairs summed in 16 bits, at most `2 * 127 * 128`, no
+    /// saturation) and `madd` by 1, eight rows per register (one register for 8 rows, two for 16).
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stack_first_layer_avx2(
+        us: &[i16; NNUE_HIDDEN_SIZE],
+        them: &[i16; NNUE_HIDDEN_SIZE],
+        columns: &[StackColumn; STACK_GROUPS],
+    ) -> [i32; NNUE_STACK_L1] {
+        use std::arch::x86_64::*;
+        use std::mem::MaybeUninit;
+        let mut groups = MaybeUninit::<[i32; STACK_GROUPS]>::uninit();
+        let mut nonzero = MaybeUninit::<[u16; STACK_GROUPS]>::uninit();
+        let (groups, nonzero) = (groups.as_mut_ptr() as *mut i32, nonzero.as_mut_ptr() as *mut u16);
+        // SAFETY: AVX2 by this function's contract; both buffers hold `STACK_GROUPS` values.
+        let count = unsafe { Self::stack_nonzero_groups_avx2(us, them, groups, nonzero) };
         let ones = _mm256_set1_epi16(1);
-        let product = |i: usize| {
-            // SAFETY: `i < count`: the index was written in pass 1 and is below `STACK_GROUPS`, its
-            // group was written in pass 1, and a `StackColumn` is `REGS` aligned 32-byte registers.
-            unsafe {
-                let group = *nonzero.add(i) as usize;
-                let a = _mm256_set1_epi32(*groups.add(group));
-                let column = columns.get_unchecked(group).0.as_ptr() as *const __m256i;
-                std::array::from_fn::<__m256i, REGS, _>(|r| {
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_load_si256(column.add(r))), ones)
-                })
-            }
+        // SAFETY: `i < count`, see `stack_column_registers`.
+        let product = |i: usize| unsafe {
+            let (a, w) = Self::stack_column_registers(groups, nonzero, columns, i);
+            w.map(|w| _mm256_madd_epi16(_mm256_maddubs_epi16(a, w), ones))
         };
-        let (mut sums_a, mut sums_b) = ([zero; REGS], [zero; REGS]);
+        let zero = _mm256_setzero_si256();
+        let (mut sums_a, mut sums_b) = ([zero; STACK_REGS], [zero; STACK_REGS]);
         let mut i = 0;
         while i + 1 < count {
             let p = product(i);
             let q = product(i + 1);
-            for r in 0..REGS {
+            for r in 0..STACK_REGS {
                 sums_a[r] = _mm256_add_epi32(sums_a[r], p[r]);
                 sums_b[r] = _mm256_add_epi32(sums_b[r], q[r]);
             }
@@ -1361,13 +1399,95 @@ impl NNUEService {
         }
         if i < count {
             let p = product(i);
-            for r in 0..REGS {
+            for r in 0..STACK_REGS {
                 sums_a[r] = _mm256_add_epi32(sums_a[r], p[r]);
             }
         }
+        Self::store_stack_sums(sums_a, sums_b)
+    }
+
+    /// [`Self::stack_first_layer_avx2`] with AVX-512 VNNI on 256-bit registers (step 130 C1): pass 2
+    /// adds each nonzero group by one `vpdpbusd`, which sums the four u8 x i8 products into 32 bits
+    /// directly. `maddubs` never saturates here (see above), so the integers are the same.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2, AVX-512 VNNI and AVX-512 VL.
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[target_feature(enable = "avx2,avx512vnni,avx512vl")]
+    unsafe fn stack_first_layer_vnni(
+        us: &[i16; NNUE_HIDDEN_SIZE],
+        them: &[i16; NNUE_HIDDEN_SIZE],
+        columns: &[StackColumn; STACK_GROUPS],
+    ) -> [i32; NNUE_STACK_L1] {
+        use std::arch::x86_64::*;
+        use std::mem::MaybeUninit;
+        let mut groups = MaybeUninit::<[i32; STACK_GROUPS]>::uninit();
+        let mut nonzero = MaybeUninit::<[u16; STACK_GROUPS]>::uninit();
+        let (groups, nonzero) = (groups.as_mut_ptr() as *mut i32, nonzero.as_mut_ptr() as *mut u16);
+        // SAFETY: AVX2 by this function's contract; both buffers hold `STACK_GROUPS` values.
+        let count = unsafe { Self::stack_nonzero_groups_avx2(us, them, groups, nonzero) };
+        let zero = _mm256_setzero_si256();
+        let (mut sums_a, mut sums_b) = ([zero; STACK_REGS], [zero; STACK_REGS]);
+        let mut i = 0;
+        while i + 1 < count {
+            // SAFETY: `i + 1 < count`, see `stack_column_registers`.
+            let ((a, w), (b, v)) = unsafe {
+                (Self::stack_column_registers(groups, nonzero, columns, i), Self::stack_column_registers(groups, nonzero, columns, i + 1))
+            };
+            for r in 0..STACK_REGS {
+                sums_a[r] = _mm256_dpbusd_epi32(sums_a[r], a, w[r]);
+                sums_b[r] = _mm256_dpbusd_epi32(sums_b[r], b, v[r]);
+            }
+            i += 2;
+        }
+        if i < count {
+            // SAFETY: `i < count`.
+            let (a, w) = unsafe { Self::stack_column_registers(groups, nonzero, columns, i) };
+            for r in 0..STACK_REGS {
+                sums_a[r] = _mm256_dpbusd_epi32(sums_a[r], a, w[r]);
+            }
+        }
+        Self::store_stack_sums(sums_a, sums_b)
+    }
+
+    /// The `i`-th nonzero group of pass 1: its four activations broadcast to every 32-bit lane, and
+    /// its column's `STACK_REGS` registers of eight rows of four i8 weights.
+    ///
+    /// # Safety
+    /// AVX2; `i` is below the count pass 1 returned for `groups` and `nonzero`, so the index was
+    /// written and is below `STACK_GROUPS`, its group was written, and a `StackColumn` is
+    /// `STACK_REGS` 32-byte registers on a 32-byte boundary.
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn stack_column_registers(
+        groups: *const i32,
+        nonzero: *const u16,
+        columns: &[StackColumn; STACK_GROUPS],
+        i: usize,
+    ) -> (std::arch::x86_64::__m256i, [std::arch::x86_64::__m256i; STACK_REGS]) {
+        use std::arch::x86_64::*;
+        // SAFETY: the caller's contract.
+        unsafe {
+            let group = *nonzero.add(i) as usize;
+            let a = _mm256_set1_epi32(*groups.add(group));
+            let column = columns.get_unchecked(group).0.as_ptr() as *const __m256i;
+            (a, std::array::from_fn(|r| _mm256_load_si256(column.add(r))))
+        }
+    }
+
+    /// Adds the two interleaved sums of pass 2 and stores them as the rows' 32-bit totals.
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn store_stack_sums(
+        sums_a: [std::arch::x86_64::__m256i; STACK_REGS],
+        sums_b: [std::arch::x86_64::__m256i; STACK_REGS],
+    ) -> [i32; NNUE_STACK_L1] {
+        use std::arch::x86_64::*;
         let mut sums = [0i32; NNUE_STACK_L1];
-        for r in 0..REGS {
-            // SAFETY: `sums` is `8 * REGS` i32 = `REGS` 32-byte stores.
+        for r in 0..STACK_REGS {
+            // SAFETY: `sums` is `8 * STACK_REGS` i32 = `STACK_REGS` 32-byte stores.
             unsafe { _mm256_storeu_si256(sums.as_mut_ptr().add(8 * r) as *mut __m256i, _mm256_add_epi32(sums_a[r], sums_b[r])) };
         }
         sums
@@ -1703,7 +1823,8 @@ mod tests {
     /// Roadmap 9.5b B3: the sparse 8-bit first stack layer (only nonzero groups of four
     /// activations, i8 weights by group) gives exactly the row-by-row 8-bit dot products, scalar and
     /// AVX2 alike, for every bucket and accumulators of every value class; and it stays within
-    /// rounding of the exact SCReLU products: `|512 a - c^2| <= 256` per value.
+    /// rounding of the exact SCReLU products: `|512 a - c^2| <= 256` per value. Where the CPU has
+    /// them, the AVX2 and the AVX-512 VNNI kernel are checked as well.
     #[test]
     #[cfg(feature = "layer-stack")]
     fn the_sparse_first_layer_equals_the_row_by_row_dot_products() {
@@ -1750,6 +1871,15 @@ mod tests {
                             // SAFETY: AVX2 is available on this CPU.
                             let rows = unsafe { NNUEService::stack_first_layer_avx2(&us, &them, columns) };
                             assert_eq!(rows, expected, "avx2, bucket {bucket}");
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("avx512vnni")
+                            && std::arch::is_x86_feature_detected!("avx512vl")
+                        {
+                            // SAFETY: AVX2, AVX-512 VNNI and VL are available on this CPU.
+                            let rows = unsafe { NNUEService::stack_first_layer_vnni(&us, &them, columns) };
+                            assert_eq!(rows, expected, "vnni, bucket {bucket}");
                         }
                         checked += 1;
                     }
