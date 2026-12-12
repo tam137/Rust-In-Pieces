@@ -48,6 +48,10 @@ king-buckets-16 = []
 # `king-buckets-16` `quantised_kls.bin` (names in `.name`, all untracked). Off by default. Not combinable
 # with `hidden256` or `queen-buckets`.
 layer-stack = []
+# Step 130 b, on top of `layer-stack`: 8 instead of 16 first-layer neurons per stack (2 x 512 -> 8 -> 32
+# -> 1), the trainer's feature of the same name. Embeds `eval_models/quantised_ls8.bin` (name in `.name`,
+# untracked). Not combinable with `king-buckets-16`.
+stack-l1-8 = ["layer-stack"]
 
 [build-dependencies]
 # Compiles the vendored Fathom tablebase prober (third_party/fathom, MIT).

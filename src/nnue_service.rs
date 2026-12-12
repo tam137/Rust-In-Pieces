@@ -35,13 +35,16 @@ compile_error!("the features hidden256 and queen-buckets cannot be combined");
 compile_error!("the feature king-buckets-16 cannot be combined with hidden256 or queen-buckets yet");
 #[cfg(all(feature = "layer-stack", any(feature = "hidden256", feature = "queen-buckets")))]
 compile_error!("the feature layer-stack cannot be combined with hidden256 or queen-buckets");
+#[cfg(all(feature = "stack-l1-8", feature = "king-buckets-16"))]
+compile_error!("the features stack-l1-8 and king-buckets-16 cannot be combined");
 
 /// Roadmap 9.5: with the Cargo feature `layer-stack` every output bucket has a stack of its own,
 /// `2 x NNUE_HIDDEN_SIZE -> NNUE_STACK_L1 -> SCReLU -> NNUE_STACK_L2 -> SCReLU -> 1`, instead of one
 /// output neuron. The first layer is integer like the output neuron it replaces, the rest is f32.
 pub const NNUE_LAYER_STACK: bool = cfg!(feature = "layer-stack");
-/// Neurons of the first stack layer, per output bucket (the trainer's `STACK_L1`).
-pub const NNUE_STACK_L1: usize = 16;
+/// Neurons of the first stack layer, per output bucket (the trainer's `STACK_L1`): 16, or 8 with
+/// the feature `stack-l1-8` (step 130 b).
+pub const NNUE_STACK_L1: usize = if cfg!(feature = "stack-l1-8") { 8 } else { 16 };
 /// Neurons of the second stack layer, per output bucket (the trainer's `STACK_L2`).
 pub const NNUE_STACK_L2: usize = 32;
 /// Integer rows of the output side: one per bucket, or one per first-layer neuron of every stack.
@@ -199,7 +202,8 @@ const _: () = assert!(
 /// bucket as i8, row by row `[row 0: n0 n1 n2 n3, row 1: ..]` (roadmap 9.5b B3): a nonzero group of
 /// activations adds this one cache line to all rows at once.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(C, align(64))]
+#[cfg_attr(not(feature = "stack-l1-8"), repr(C, align(64)))]
+#[cfg_attr(feature = "stack-l1-8", repr(C, align(32)))]
 pub struct StackColumn(pub [i8; STACK_GROUP * NNUE_STACK_L1]);
 
 impl StackColumn {
@@ -300,8 +304,10 @@ impl NNUENetwork {
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_eb.bin");
     #[cfg(all(feature = "king-buckets-16", not(feature = "layer-stack")))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_kb.bin");
-    #[cfg(all(feature = "layer-stack", not(feature = "king-buckets-16")))]
+    #[cfg(all(feature = "layer-stack", not(any(feature = "king-buckets-16", feature = "stack-l1-8"))))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_ls.bin");
+    #[cfg(feature = "stack-l1-8")]
+    pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_ls8.bin");
     #[cfg(all(feature = "layer-stack", feature = "king-buckets-16"))]
     pub const EMBEDDED_NET_BYTES: &'static [u8] = include_bytes!("../eval_models/quantised_kls.bin");
     #[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16", feature = "layer-stack")))]
@@ -448,8 +454,10 @@ const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_qb.name")
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_eb.name");
 #[cfg(all(feature = "king-buckets-16", not(feature = "layer-stack")))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_kb.name");
-#[cfg(all(feature = "layer-stack", not(feature = "king-buckets-16")))]
+#[cfg(all(feature = "layer-stack", not(any(feature = "king-buckets-16", feature = "stack-l1-8"))))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_ls.name");
+#[cfg(feature = "stack-l1-8")]
+const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_ls8.name");
 #[cfg(all(feature = "layer-stack", feature = "king-buckets-16"))]
 const EMBEDDED_NET_NAME: &str = include_str!("../eval_models/quantised_kls.name");
 #[cfg(not(any(feature = "hidden256", feature = "queen-buckets", feature = "king-buckets-16", feature = "layer-stack")))]
@@ -1273,7 +1281,7 @@ impl NNUEService {
     /// byte is at most 127) to a list without branches through [`STACK_NONZERO_LANES`]. Then, over
     /// that list two groups at a time in separate sums: four activations broadcast, `maddubs`
     /// against the i8 column (pairs summed in 16 bits, at most `2 * 127 * 128`, no saturation) and
-    /// `madd` by 1, rows 0-7 and 8-15 in two registers.
+    /// `madd` by 1, eight rows per register (one register for 8 rows, two for 16).
     ///
     /// # Safety
     /// The CPU must support AVX2.
@@ -1286,7 +1294,10 @@ impl NNUEService {
     ) -> [i32; NNUE_STACK_L1] {
         use std::arch::x86_64::*;
         use std::mem::MaybeUninit;
-        const _: () = assert!(NNUE_STACK_L1 == 16 && STACK_GROUP == 4, "two registers of eight rows of four");
+        // Eight rows of four i8 weights fill one 256-bit register: one register for 8 rows, two for 16.
+        const REGS: usize = NNUE_STACK_L1 / 8;
+        const _: () = assert!(NNUE_STACK_L1.is_multiple_of(8) && STACK_GROUP == 4, "registers of eight rows of four");
+        const _: () = assert!(size_of::<StackColumn>() == 32 * REGS, "a column is exactly its registers");
         const _: () = assert!(STACK_ACTIVATION_SHIFT == 9, "mulhrs by c << 6 divides by 512");
         const _: () = assert!(STACK_GROUPS <= u16::MAX as usize);
         let zero = _mm256_setzero_si256();
@@ -1327,36 +1338,37 @@ impl NNUEService {
         let ones = _mm256_set1_epi16(1);
         let product = |i: usize| {
             // SAFETY: `i < count`: the index was written in pass 1 and is below `STACK_GROUPS`, its
-            // group was written in pass 1, and a `StackColumn` is 64 bytes on a 64-byte boundary.
+            // group was written in pass 1, and a `StackColumn` is `REGS` aligned 32-byte registers.
             unsafe {
                 let group = *nonzero.add(i) as usize;
                 let a = _mm256_set1_epi32(*groups.add(group));
                 let column = columns.get_unchecked(group).0.as_ptr() as *const __m256i;
-                let (w0, w1) = (_mm256_load_si256(column), _mm256_load_si256(column.add(1)));
-                (_mm256_madd_epi16(_mm256_maddubs_epi16(a, w0), ones), _mm256_madd_epi16(_mm256_maddubs_epi16(a, w1), ones))
+                std::array::from_fn::<__m256i, REGS, _>(|r| {
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_load_si256(column.add(r))), ones)
+                })
             }
         };
-        let (mut low_a, mut high_a, mut low_b, mut high_b) = (zero, zero, zero, zero);
+        let (mut sums_a, mut sums_b) = ([zero; REGS], [zero; REGS]);
         let mut i = 0;
         while i + 1 < count {
-            let (l, h) = product(i);
-            low_a = _mm256_add_epi32(low_a, l);
-            high_a = _mm256_add_epi32(high_a, h);
-            let (l, h) = product(i + 1);
-            low_b = _mm256_add_epi32(low_b, l);
-            high_b = _mm256_add_epi32(high_b, h);
+            let p = product(i);
+            let q = product(i + 1);
+            for r in 0..REGS {
+                sums_a[r] = _mm256_add_epi32(sums_a[r], p[r]);
+                sums_b[r] = _mm256_add_epi32(sums_b[r], q[r]);
+            }
             i += 2;
         }
         if i < count {
-            let (l, h) = product(i);
-            low_a = _mm256_add_epi32(low_a, l);
-            high_a = _mm256_add_epi32(high_a, h);
+            let p = product(i);
+            for r in 0..REGS {
+                sums_a[r] = _mm256_add_epi32(sums_a[r], p[r]);
+            }
         }
         let mut sums = [0i32; NNUE_STACK_L1];
-        // SAFETY: `sums` is 16 i32 = two 32-byte stores.
-        unsafe {
-            _mm256_storeu_si256(sums.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(low_a, low_b));
-            _mm256_storeu_si256(sums.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(high_a, high_b));
+        for r in 0..REGS {
+            // SAFETY: `sums` is `8 * REGS` i32 = `REGS` 32-byte stores.
+            unsafe { _mm256_storeu_si256(sums.as_mut_ptr().add(8 * r) as *mut __m256i, _mm256_add_epi32(sums_a[r], sums_b[r])) };
         }
         sums
     }
@@ -1418,6 +1430,8 @@ mod tests {
     const EMBEDDED_NET_FILE: &str =
         if cfg!(feature = "hidden256") {
             "eval_models/quantised256.bin"
+        } else if cfg!(feature = "stack-l1-8") {
+            "eval_models/quantised_ls8.bin"
         } else if cfg!(feature = "layer-stack") && cfg!(feature = "king-buckets-16") {
             "eval_models/quantised_kls.bin"
         } else if cfg!(feature = "layer-stack") {
