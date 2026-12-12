@@ -311,3 +311,68 @@ fn report_activation_sparsity() {
     println!("zero pairs   {:.1} %   zero groups of 4 {:.1} %", pct(zero_pairs, pairs), pct(zero_quads, quads));
     println!("largest |first-layer weight| {max_weight} (i8 range would need <= 127 after rescaling)");
 }
+
+/// Step 130 C3: time stamp counter ticks per call of the first stack layer on the accumulators of
+/// real positions, which lie ready in the cache and are only read - what the kernel costs without
+/// any wait for the search's stores. Pass 1 alone and every kernel this CPU can run, with the mean
+/// number of nonzero groups. Prints a table, asserts nothing.
+#[test]
+#[cfg(all(feature = "layer-stack", target_arch = "x86_64", target_feature = "avx2"))]
+#[ignore = "benchmark; needs NNUE_TEST_NET and NNUE_SPARSITY_DATA (lines `fen | cp | wdl`)"]
+fn bench_stack_first_layer() {
+    use crate::nnue_service::NNUE_HIDDEN_SIZE;
+    use std::hint::black_box;
+    use std::mem::MaybeUninit;
+    type Half = [i16; NNUE_HIDDEN_SIZE];
+    // SAFETY: reading the time stamp counter has no preconditions on x86-64.
+    let ticks = || unsafe { std::arch::x86_64::_rdtsc() };
+    let path = std::env::var("NNUE_SPARSITY_DATA").expect("NNUE_SPARSITY_DATA is not set");
+    let limit: usize = std::env::var("NNUE_BENCH_POSITIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+    let net = test_net();
+    let data = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let inputs: Vec<(Box<Half>, Box<Half>, usize)> = data
+        .lines()
+        .take(limit)
+        .map(|line| {
+            let board = FenService.set_fen(line.split('|').next().unwrap().trim());
+            let acc = NNUEService::compute_accumulator(&board, &net);
+            (Box::new(acc.white), Box::new(acc.black), NNUEService::get_output_bucket(&board))
+        })
+        .collect();
+    let columns = |bucket: usize| -> &[StackColumn; STACK_GROUPS] {
+        net.stack_columns[bucket * STACK_GROUPS..(bucket + 1) * STACK_GROUPS].try_into().unwrap()
+    };
+    type Kernel = unsafe fn(&Half, &Half, &[StackColumn; STACK_GROUPS]) -> [i32; NNUE_STACK_L1];
+    let mut kernels: Vec<(&str, Kernel)> = vec![("avx2", NNUEService::stack_first_layer_avx2)];
+    if super::stack_vnni_available() {
+        kernels.push(("vnni", NNUEService::stack_first_layer_vnni));
+    }
+    // SAFETY (all calls below): the kernels run only where `kernels` admitted them; the buffers
+    // hold `STACK_GROUPS` values.
+    let pass1 = |us: &Half, them: &Half| unsafe {
+        let mut groups = MaybeUninit::<[i32; STACK_GROUPS]>::uninit();
+        let mut nonzero = MaybeUninit::<[u16; STACK_GROUPS]>::uninit();
+        let count = NNUEService::stack_nonzero_groups_avx2(us, them, groups.as_mut_ptr() as *mut i32, nonzero.as_mut_ptr() as *mut u16);
+        black_box((&groups, &nonzero));
+        count
+    };
+    let rounds = 20;
+    let calls = (rounds * inputs.len()) as f64;
+    let time = |body: &dyn Fn(&Half, &Half, usize)| {
+        let start = ticks();
+        for _ in 0..rounds {
+            for (us, them, bucket) in &inputs {
+                body(us, them, *bucket);
+            }
+        }
+        (ticks() - start) as f64 / calls
+    };
+    let nonzero: usize = inputs.iter().map(|(us, them, _)| pass1(us, them)).sum();
+    println!("{} positions, {:.1} nonzero groups of {} per call", inputs.len(), nonzero as f64 / inputs.len() as f64, STACK_GROUPS);
+    println!("{:<8} {:>12}", "", "ticks/call");
+    println!("{:<8} {:>12.0}", "pass 1", time(&|us, them, _| { black_box(pass1(black_box(us), black_box(them))); }));
+    for (name, kernel) in kernels {
+        let cost = time(&|us, them, bucket| { black_box(unsafe { kernel(black_box(us), black_box(them), columns(bucket)) }); });
+        println!("{:<8} {:>12.0}", name, cost);
+    }
+}
