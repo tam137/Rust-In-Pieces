@@ -54,8 +54,13 @@ compile_error!("the features layer-stack and queen-buckets cannot be combined");
 /// Roadmap 9.5: with the feature `layer-stack` every output bucket has a stack of its own,
 /// `2 x HIDDEN -> STACK_L1 -> SCReLU -> STACK_L2 -> SCReLU -> 1`, instead of one output neuron.
 pub const LAYER_STACK: bool = cfg!(feature = "layer-stack");
-/// Neurons of the first stack layer (`l1`), per output bucket.
-pub const STACK_L1: usize = 16;
+/// Neurons of the first stack layer (`l1`), per output bucket: 16, or 8 with the feature
+/// `stack-l1-8`.
+pub const STACK_L1: usize = if cfg!(feature = "stack-l1-8") { 8 } else { 16 };
+/// With `stack-l1-8`, the bound on the first stack layer's float weights: `QB * 0.98` rounds to at
+/// most 63 in the file, so the engine may add two `maddubs` products (each at most `2 * 127 * 63`)
+/// in 16 bits without overflow. `None` leaves the layer unbounded, as in the 16-neuron networks.
+pub const STACK_L1_WEIGHT_CLIP: Option<f32> = if cfg!(feature = "stack-l1-8") { Some(0.98) } else { None };
 /// Neurons of the second stack layer (`l2`), per output bucket.
 pub const STACK_L2: usize = 32;
 
@@ -587,7 +592,9 @@ mod tests {
 
     /// File size of a 256-neuron network: 8 buckets (every release up to v0.55.0-NNUE), or 12 with
     /// `queen-buckets`.
-    const SIZE_256: usize = if LAYER_STACK && cfg!(feature = "king-buckets-16") {
+    const SIZE_256: usize = if cfg!(feature = "stack-l1-8") {
+        4_008_768
+    } else if LAYER_STACK && cfg!(feature = "king-buckets-16") {
         6_442_048
     } else if LAYER_STACK {
         4_082_752
@@ -605,7 +612,9 @@ mod tests {
     fn quantised_size_of_the_current_network() {
         assert_eq!(expected_quantised_bytes(256), SIZE_256);
         // 512 neurons: the engine's `quantised.bin`, or the 12-bucket `quantised_qb.bin`.
-        let size_512 = if LAYER_STACK && cfg!(feature = "king-buckets-16") {
+        let size_512 = if cfg!(feature = "stack-l1-8") {
+            8_006_976
+        } else if LAYER_STACK && cfg!(feature = "king-buckets-16") {
             12_865_088
         } else if LAYER_STACK {
             8_146_496
@@ -619,6 +628,15 @@ mod tests {
             7_881_792
         };
         assert_eq!(expected_quantised_bytes(512), size_512);
+    }
+
+    #[test]
+    fn the_first_stack_layer_bound_fits_two_maddubs_products_in_16_bits() {
+        if let Some(clip) = STACK_L1_WEIGHT_CLIP {
+            let largest = (clip * QB as f32).round() as i32;
+            assert!(largest <= 63, "{largest}");
+            assert!(2 * (2 * 127 * largest) <= i16::MAX as i32);
+        }
     }
 
     #[test]
@@ -832,8 +850,9 @@ mod tests {
     /// The layer-stack tail: l0b and l1w in i16, the five small tensors in f32.
     #[test]
     fn the_tail_holds_the_output_side_of_this_build() {
+        let l1 = if cfg!(feature = "stack-l1-8") { 8 } else { 16 };
         let expected = if LAYER_STACK {
-            2 * 512 + 2 * OUTPUT_BUCKETS * 16 * 1024 + 4 * OUTPUT_BUCKETS * (16 + 32 * 16 + 32 + 32 + 1)
+            2 * 512 + 2 * OUTPUT_BUCKETS * l1 * 1024 + 4 * OUTPUT_BUCKETS * (l1 + 32 * l1 + 32 + 32 + 1)
         } else {
             2 * (512 + OUTPUT_BUCKETS * 1024 + OUTPUT_BUCKETS)
         };

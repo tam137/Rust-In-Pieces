@@ -28,7 +28,7 @@ use bullet::{
 };
 use suprah_nnue_trainer::{
     BATCH_SIZE, BUCKET_LAYOUT, Command, Config, EvalRequest, INITIAL_LR, INPUT_BUCKETS, INPUT_SIZE,
-    LAYER_STACK, OUTPUT_BUCKETS, PadRequest, QA, QB, STACK_L1, STACK_L2, USAGE, expected_quantised_bytes, format_reference_line,
+    LAYER_STACK, OUTPUT_BUCKETS, PadRequest, QA, QB, STACK_L1, STACK_L1_WEIGHT_CLIP, STACK_L2, USAGE, expected_quantised_bytes, format_reference_line,
     pad_network, parse_args, record_bucket, reference_fens,
 };
 use bullet::game::formats::bulletformat::ChessBoard;
@@ -193,6 +193,10 @@ fn build_trainer(hidden: usize) -> Trainer {
     };
     trainer.optimiser.set_params_for_weight("l0w", clip);
     trainer.optimiser.set_params_for_weight("l0f", clip);
+    if let Some(bound) = STACK_L1_WEIGHT_CLIP {
+        let stack_clip = AdamWParams { max_weight: bound, min_weight: -bound, ..Default::default() };
+        trainer.optimiser.set_params_for_weight("l1w", stack_clip);
+    }
     trainer
 }
 

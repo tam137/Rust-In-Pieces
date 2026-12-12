@@ -30,6 +30,10 @@ king-buckets-16 = []
 # Roadmap 9.5: one layer stack per output bucket (2 x HIDDEN -> 16 -> 32 -> 1, SCReLU) instead of one
 # output neuron; the engine's feature of the same name loads these networks.
 layer-stack = []
+# Roadmap 9.5, step 130 b: on top of `layer-stack`, 8 instead of 16 first-layer neurons per stack
+# (2 x HIDDEN -> 8 -> 32 -> 1), first-layer weights bounded to +-63 in the file (i8 pairs without
+# 16-bit overflow); the engine's feature of the same name loads these networks.
+stack-l1-8 = ["layer-stack"]
 
 [[bin]]
 name = "suprah-nnue-trainer"
