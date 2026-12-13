@@ -261,7 +261,7 @@ fn stack_activation(value: i16) -> u8 {
 }
 
 /// The trainer's SCReLU on a float: `clamp(x, 0, 1)^2`.
-#[cfg(feature = "layer-stack")]
+#[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))))]
 #[inline(always)]
 fn screlu_f32(x: f32) -> f32 {
     let clamped = x.clamp(0.0, 1.0);
@@ -1493,25 +1493,79 @@ impl NNUEService {
         sums
     }
 
-    /// The f32 layers after the first: `NNUE_STACK_L1 -> NNUE_STACK_L2 -> SCReLU -> 1`. The second
-    /// layer adds one input's weights to all its neurons at a time (vectorised); each neuron still
-    /// sums bias and products in input order, so the result is the plain loop's to the bit. The
-    /// output sum stays sequential for the same reason.
+    /// The factor from the first stack layer's integer sums to the trainer's floats.
     #[cfg(feature = "layer-stack")]
-    #[inline(always)]
-    fn stack_tail(stack: &LayerStack, first: &[f32; NNUE_STACK_L1]) -> f32 {
+    const STACK_DOT_SCALE: f32 = (1 << STACK_ACTIVATION_SHIFT) as f32 / (NNUE_QA * NNUE_QA * NNUE_QB) as f32;
+
+    /// The stack after the first layer's integer sums `dots`: scaling plus bias and SCReLU of the
+    /// first layer, then `NNUE_STACK_L1 -> NNUE_STACK_L2 -> SCReLU -> 1` in f32, in the trainer's
+    /// units. Portable; sums in input order. The x86-64-v3 builds use [`Self::stack_head_tail_avx2`].
+    #[cfg(all(feature = "layer-stack", any(test, not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))))]
+    fn stack_head_tail_scalar(stack: &LayerStack, dots: &[i32; NNUE_STACK_L1]) -> f32 {
+        let first: [f32; NNUE_STACK_L1] =
+            std::array::from_fn(|neuron| screlu_f32(dots[neuron] as f32 * Self::STACK_DOT_SCALE + stack.l1_biases[neuron]));
         let mut hidden = stack.l2_biases;
         for (x, weights) in first.iter().zip(&stack.l2_weights) {
             for (h, w) in hidden.iter_mut().zip(weights) {
                 *h += w * x;
             }
         }
-        let activated: [f32; NNUE_STACK_L2] = std::array::from_fn(|n| stack.l3_weights[n] * screlu_f32(hidden[n]));
         let mut output = stack.l3_bias;
-        for product in activated {
-            output += product;
+        for (w, h) in stack.l3_weights.iter().zip(hidden) {
+            output += w * screlu_f32(h);
         }
         output
+    }
+
+    /// [`Self::stack_head_tail_scalar`] in AVX2 registers with FMA (step 132): the first layer's
+    /// `NNUE_STACK_L1` neurons in one or two registers, the second layer's 32 neurons in four, one
+    /// broadcast and four FMA per input, and the output as four FMA lanes summed at the end. The
+    /// summation order differs from the scalar path, so results agree up to f32 rounding.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2 and FMA.
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64", any(test, all(target_feature = "avx2", target_feature = "fma"))))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn stack_head_tail_avx2(stack: &LayerStack, dots: &[i32; NNUE_STACK_L1]) -> f32 {
+        use std::arch::x86_64::*;
+        const LANES: usize = 8;
+        const HIDDEN_REGS: usize = NNUE_STACK_L2 / LANES;
+        const _: () = assert!(NNUE_STACK_L1.is_multiple_of(LANES) && NNUE_STACK_L2.is_multiple_of(LANES));
+        let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let screlu = |x: __m256| {
+            let c = _mm256_min_ps(_mm256_max_ps(x, zero), one);
+            _mm256_mul_ps(c, c)
+        };
+        let scale = _mm256_set1_ps(Self::STACK_DOT_SCALE);
+        let mut first = [0.0f32; NNUE_STACK_L1];
+        for r in 0..NNUE_STACK_L1 / LANES {
+            // SAFETY: `r * LANES + LANES <= NNUE_STACK_L1` for `dots`, `l1_biases` and `first`.
+            unsafe {
+                let sums = _mm256_cvtepi32_ps(_mm256_loadu_si256(dots.as_ptr().add(r * LANES) as *const __m256i));
+                let biases = _mm256_loadu_ps(stack.l1_biases.as_ptr().add(r * LANES));
+                _mm256_storeu_ps(first.as_mut_ptr().add(r * LANES), screlu(_mm256_fmadd_ps(sums, scale, biases)));
+            }
+        }
+        // SAFETY: every load reads `LANES` floats at `j * LANES < NNUE_STACK_L2` of a row of
+        // `NNUE_STACK_L2` floats.
+        unsafe {
+            let mut hidden: [__m256; HIDDEN_REGS] =
+                std::array::from_fn(|j| _mm256_loadu_ps(stack.l2_biases.as_ptr().add(j * LANES)));
+            for (x, weights) in first.iter().zip(&stack.l2_weights) {
+                let x = _mm256_set1_ps(*x);
+                for (j, h) in hidden.iter_mut().enumerate() {
+                    *h = _mm256_fmadd_ps(_mm256_loadu_ps(weights.as_ptr().add(j * LANES)), x, *h);
+                }
+            }
+            let mut output = zero;
+            for (j, h) in hidden.into_iter().enumerate() {
+                output = _mm256_fmadd_ps(_mm256_loadu_ps(stack.l3_weights.as_ptr().add(j * LANES)), screlu(h), output);
+            }
+            let half = _mm_add_ps(_mm256_castps256_ps128(output), _mm256_extractf128_ps::<1>(output));
+            let pair = _mm_add_ps(half, _mm_movehl_ps(half, half));
+            let single = _mm_add_ss(pair, _mm_shuffle_ps::<0b01>(pair, pair));
+            _mm_cvtss_f32(single) + stack.l3_bias
+        }
     }
 
     /// Roadmap 9.5: the stack of `bucket`, in centipawns for the side to move. The first layer takes
@@ -1521,13 +1575,15 @@ impl NNUEService {
     #[cfg(feature = "layer-stack")]
     #[inline(always)]
     fn stack_output(net: &NNUENetwork, bucket: usize, us: &[i16; NNUE_HIDDEN_SIZE], them: &[i16; NNUE_HIDDEN_SIZE]) -> i16 {
-        const DOT_SCALE: f32 = (1 << STACK_ACTIVATION_SHIFT) as f32 / (NNUE_QA * NNUE_QA * NNUE_QB) as f32;
         let stack = &net.stacks[bucket];
         let dots = Self::stack_first_layer(net, bucket, us, them);
-        let first: [f32; NNUE_STACK_L1] =
-            std::array::from_fn(|neuron| screlu_f32(dots[neuron] as f32 * DOT_SCALE + stack.l1_biases[neuron]));
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+        // SAFETY: the binary is built for AVX2 and FMA.
+        let raw = unsafe { Self::stack_head_tail_avx2(stack, &dots) };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+        let raw = Self::stack_head_tail_scalar(stack, &dots);
 
-        let eval = Self::stack_tail(stack, &first) * NNUE_SCALE as f32;
+        let eval = raw * NNUE_SCALE as f32;
         eval.clamp(-(i16::MAX as f32), i16::MAX as f32) as i16
     }
 
@@ -1787,6 +1843,42 @@ mod tests {
 
     /// The engine's stack (integer first layer, f32 after it) agrees with the exact f64 formula to
     /// within one centipawn (truncation, plus f32 rounding) for every bucket and accumulators of every value class.
+    /// Step 132: the AVX2/FMA stack after the first layer's integer sums (scaling, SCReLU, the two
+    /// f32 layers) agrees with the scalar one up to f32 rounding of the free summation order, for
+    /// every bucket and sums of every size: negative, inside the SCReLU range, saturated.
+    #[test]
+    #[cfg(all(feature = "layer-stack", target_arch = "x86_64"))]
+    fn the_vector_stack_head_and_tail_match_the_scalar_one() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let mut state = 0xA076_1D64_78BD_642F_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let scale = 1.0 / NNUEService::STACK_DOT_SCALE;
+        let mut checked = 0;
+        for seed in 1..=4u64 {
+            let net = random_layer_stack_network(seed * 0x2545_F491_4F6C_DD1D);
+            for _ in 0..50 {
+                // Sums from -1.5 to 1.5 in the first layer's float units, so the biases push some
+                // neurons below 0 and some above the SCReLU ceiling of 1.
+                let dots: [i32; NNUE_STACK_L1] = std::array::from_fn(|_| (((next() % 3001) as f32 / 1000.0 - 1.5) * scale) as i32);
+                for stack in &net.stacks {
+                    let scalar = NNUEService::stack_head_tail_scalar(stack, &dots);
+                    // SAFETY: AVX2 and FMA were detected above.
+                    let vector = unsafe { NNUEService::stack_head_tail_avx2(stack, &dots) };
+                    assert!((scalar - vector).abs() <= 1e-5 * scalar.abs().max(1.0), "{dots:?}: scalar {scalar}, vector {vector}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 50 * NNUE_OUTPUT_BUCKETS);
+    }
+
     #[test]
     #[cfg(feature = "layer-stack")]
     fn the_layer_stack_matches_the_exact_reference() {
@@ -1902,9 +1994,9 @@ mod tests {
         assert_eq!((stack_activation(15), stack_activation(16), stack_activation(255)), (0, 1, 127));
     }
 
-    /// Roadmap 9.5b B4: the f32 layers after the first, run as 16 vector updates of all 32 second-
-    /// layer neurons, give bit for bit what the neuron-by-neuron loop gives: every neuron still sums
-    /// its bias and then the 16 products in input order.
+    /// Roadmap 9.5b B4: the portable f32 layers after the first, run as vector updates of all 32
+    /// second-layer neurons, give bit for bit what the neuron-by-neuron loop gives: every neuron still
+    /// sums its bias and then the products in input order.
     #[test]
     #[cfg(feature = "layer-stack")]
     fn the_vectorised_tail_equals_the_neuron_by_neuron_loop() {
@@ -1919,7 +2011,11 @@ mod tests {
             let net = random_layer_stack_network(seed * 0x9E37_79B9);
             for stack in &net.stacks {
                 for _ in 0..50 {
-                    let first: [f32; NNUE_STACK_L1] = std::array::from_fn(|_| (next() % 1001) as f32 / 1000.0);
+                    let dots: [i32; NNUE_STACK_L1] =
+                        std::array::from_fn(|_| ((next() % 1001) as f32 / 1000.0 / NNUEService::STACK_DOT_SCALE) as i32);
+                    let first: [f32; NNUE_STACK_L1] = std::array::from_fn(|n| {
+                        screlu_f32(dots[n] as f32 * NNUEService::STACK_DOT_SCALE + stack.l1_biases[n])
+                    });
                     let mut expected = stack.l3_bias;
                     for neuron in 0..NNUE_STACK_L2 {
                         let mut sum = stack.l2_biases[neuron];
@@ -1928,7 +2024,7 @@ mod tests {
                         }
                         expected += stack.l3_weights[neuron] * screlu_f32(sum);
                     }
-                    assert_eq!(NNUEService::stack_tail(stack, &first).to_bits(), expected.to_bits());
+                    assert_eq!(NNUEService::stack_head_tail_scalar(stack, &dots).to_bits(), expected.to_bits());
                 }
             }
         }
