@@ -219,6 +219,10 @@ pub struct Config {
     pub threads: usize,
     /// Save a checkpoint every this many superbatches (and always at the end).
     pub save_rate: usize,
+    /// Step 131: weight `lambda` of the sparsity penalty, `lambda` times the mean SCReLU activation of
+    /// the first stack layer's `2 x hidden` inputs, added to the loss. Zero (the default) builds no
+    /// penalty, so the graph is exactly the one without the option. Needs `layer-stack`.
+    pub stack_sparsity: f32,
 }
 
 impl Default for Config {
@@ -237,6 +241,7 @@ impl Default for Config {
             eval_scale: DEFAULT_EVAL_SCALE,
             threads: 4,
             save_rate: 10,
+            stack_sparsity: 0.0,
         }
     }
 }
@@ -386,6 +391,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             "--scale" => cfg.eval_scale = number(option, value)?,
             "-t" | "--threads" => cfg.threads = number(option, value)?,
             "--save-rate" => cfg.save_rate = number(option, value)?,
+            "--stack-sparsity" => cfg.stack_sparsity = number(option, value)?,
             "--eval-fens" => eval_fens = Some(value.clone()),
             _ => return Err(format!("unknown option {option}")),
         }
@@ -476,6 +482,12 @@ fn validate(cfg: &Config) -> Result<(), String> {
     if cfg.resume.is_some() && cfg.load_weights.is_some() {
         return Err("--resume and --load-weights exclude each other".to_string());
     }
+    if !(cfg.stack_sparsity.is_finite() && cfg.stack_sparsity >= 0.0) {
+        return Err("--stack-sparsity must be a finite number >= 0".to_string());
+    }
+    if cfg.stack_sparsity > 0.0 && !LAYER_STACK {
+        return Err("--stack-sparsity acts on the layer stack and needs the feature layer-stack".to_string());
+    }
     Ok(())
 }
 
@@ -504,6 +516,8 @@ Options:
       --scale <X>                   Evaluation scale in centipawns [default: 400]
   -t, --threads <N>                 Data loader threads [default: 4]
       --save-rate <N>               Checkpoint every N superbatches [default: 10]
+      --stack-sparsity <X>          Add X times the mean SCReLU activation of the stack inputs to
+                                    the loss (layer-stack only); 0 = no penalty [default: 0]
       --eval-fens <FILE>            Evaluate the FENs of FILE with the checkpoint given by
                                     --resume and print `fen | centipawns (side to move)`;
                                     no training (reference for the engine's NNUE tests)
@@ -750,6 +764,30 @@ mod tests {
     fn help_is_recognised() {
         assert_eq!(parse_args(&args(&["--help"])), Ok(Command::Help));
         assert_eq!(parse_args(&args(&["-h"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn stack_sparsity_defaults_to_zero_and_is_parsed() {
+        assert_eq!(train(&["--data", "a.data", "-s", "8"]).stack_sparsity, 0.0);
+        let with = parse_args(&args(&["--data", "a.data", "-s", "8", "--stack-sparsity", "0.0003"]));
+        if LAYER_STACK {
+            match with {
+                Ok(Command::Train(cfg)) => assert_eq!(cfg.stack_sparsity, 0.0003),
+                other => panic!("expected a training config, got {other:?}"),
+            }
+        } else {
+            assert!(with.is_err(), "the penalty acts on the stack inputs and needs layer-stack");
+        }
+    }
+
+    #[test]
+    fn a_negative_or_non_finite_stack_sparsity_is_rejected() {
+        for value in ["-0.001", "NaN", "inf"] {
+            assert!(
+                parse_args(&args(&["--data", "a.data", "-s", "8", "--stack-sparsity", value])).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

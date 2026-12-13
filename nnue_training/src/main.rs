@@ -148,7 +148,10 @@ fn main() {
     }
 }
 
-fn build_trainer(hidden: usize) -> Trainer {
+/// The trainer for `hidden` neurons per perspective. `stack_sparsity` (step 131) adds that weight
+/// times the mean SCReLU activation of the first stack layer's inputs to the loss; at zero no penalty
+/// node is built, so the graph is exactly the plain `sigmoid(out)` squared error against the target.
+fn build_trainer(hidden: usize, stack_sparsity: f32) -> Trainer {
     let builder = ValueTrainerBuilder::default();
     // The CPU backend runs as one device per thread and needs the count up front.
     #[cfg(feature = "cpu")]
@@ -160,8 +163,7 @@ fn build_trainer(hidden: usize) -> Trainer {
         .inputs(ChessBucketsMirrored::new(BUCKET_LAYOUT))
         .output_buckets(Outputs::default())
         .save_format(&save_format())
-        .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
+        .build_custom(|builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
             let l0f =
                 builder.new_weights("l0f", Shape::new(hidden, INPUT_SIZE), InitSettings::Zeroed);
             let expanded_factoriser = l0f.repeat(NUM_INPUT_BUCKETS);
@@ -173,7 +175,7 @@ fn build_trainer(hidden: usize) -> Trainer {
             let ntm_hidden = l0.forward(ntm_inputs).screlu();
             let hidden_layer = stm_hidden.concat(ntm_hidden);
 
-            if LAYER_STACK {
+            let output = if LAYER_STACK {
                 let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS * STACK_L1);
                 let l2 = builder.new_affine("l2", STACK_L1, OUTPUT_BUCKETS * STACK_L2);
                 let l3 = builder.new_affine("l3", STACK_L2, OUTPUT_BUCKETS);
@@ -183,6 +185,16 @@ fn build_trainer(hidden: usize) -> Trainer {
             } else {
                 let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
                 l1.forward(hidden_layer).select(output_buckets)
+            };
+            let loss = output.sigmoid().squared_error(targets);
+            if stack_sparsity > 0.0 {
+                // The SCReLU outputs lie in [0, 1], so this is an L1 penalty: a constant row of
+                // `lambda / (2 * hidden)` times the stack inputs is lambda times their mean.
+                let inputs = 2 * hidden;
+                let mean = builder.new_constant(Shape::new(1, inputs), &vec![stack_sparsity / inputs as f32; inputs]);
+                (output, loss + mean.matmul(hidden_layer))
+            } else {
+                (output, loss)
             }
         });
 
@@ -244,7 +256,7 @@ fn evaluate(request: &EvalRequest) {
         eprintln!("error: {}: {e}", request.fens);
         std::process::exit(1);
     });
-    let mut trainer = build_trainer(request.hidden);
+    let mut trainer = build_trainer(request.hidden, 0.0);
     trainer.load_from_checkpoint(&request.checkpoint);
     for fen in reference_fens(&text) {
         let raw = trainer.eval(fen);
@@ -253,7 +265,7 @@ fn evaluate(request: &EvalRequest) {
 }
 
 fn train(cfg: &Config) {
-    let mut trainer = build_trainer(cfg.hidden);
+    let mut trainer = build_trainer(cfg.hidden, cfg.stack_sparsity);
 
     if let Some(dir) = &cfg.resume {
         trainer.load_from_checkpoint(dir);
@@ -329,6 +341,9 @@ fn print_config(cfg: &Config) {
         );
     }
     println!("WDL / scale     : {} / {}", cfg.wdl, cfg.eval_scale);
+    if cfg.stack_sparsity > 0.0 {
+        println!("Stack sparsity  : {} x mean SCReLU activation of the stack inputs", cfg.stack_sparsity);
+    }
     println!(
         "Learning rate   : cosine {INITIAL_LR} -> {:e}",
         cfg.final_lr()
@@ -350,6 +365,31 @@ fn print_config(cfg: &Config) {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// Step 131: the sparsity penalty enters only the loss. A graph with the penalty loads the weights
+    /// of one without it and evaluates every position the same, up to float rounding.
+    #[test]
+    #[cfg(feature = "layer-stack")]
+    fn the_stack_sparsity_penalty_leaves_the_network_output_unchanged() {
+        let dir = std::env::temp_dir().join(format!("suprah-sparsity-{}", std::process::id()));
+        let dir = dir.to_str().unwrap().to_string();
+        let plain = build_trainer(32, 0.0);
+        plain.save_to_checkpoint(&dir);
+        let mut penalised = build_trainer(32, 1e-3);
+        penalised.load_from_checkpoint(&dir);
+        let mut plain = plain;
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 4 8",
+            "8/5k2/8/3K4/8/8/5P2/8 b - - 0 50",
+        ] {
+            // A second consumer of the stack inputs can change how the graph fuses its operations,
+            // so the sums may round differently in the last bits.
+            let (a, b) = (plain.eval(fen), penalised.eval(fen));
+            assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{fen}: {a} against {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Roadmap 9.2: the trainer gives every position of the list shared with the engine the bucket
     /// the list names for this build (column 2: 8 buckets, column 3: `queen-buckets`); the engine's
