@@ -166,6 +166,16 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                     if let Some(res) = best_result {
                         stdout.write(&format!("bestmove {}", res.get_best_move_algebraic()));
                         game.do_move(&res.get_best_move_algebraic());
+                    } else {
+                        // A `stop` that arrives before the first iteration is done used to be
+                        // left without an answer, and a GUI waits for one after every `go`.
+                        match first_ordered_move(service, &game.board, &active_config, &engine_state) {
+                            Some(mv_str) => {
+                                stdout.write(&format!("bestmove {}", mv_str));
+                                game.do_move(&mv_str);
+                            }
+                            None => stdout.write("bestmove 0000"),
+                        }
                     }
                 }
 
@@ -618,6 +628,32 @@ fn is_playable_book_move(service: &Service, board: &crate::model::Board, book_mo
     }
 }
 
+/// The move the move ordering puts first on `board`, for a search that was stopped before it had
+/// a result; `None` when there is no legal move.
+fn first_ordered_move(service: &Service, board: &crate::model::Board, config: &Config, engine_state: &EngineState) -> Option<String> {
+    let mut stats = Stats::default();
+    let history_table = [[[0i32; 64]; 64]; 2];
+    let zobrist_table = engine_state.zobrist_table.read().unwrap().clone();
+    let context = crate::model::SearchContext {
+        zobrist_table: &zobrist_table,
+        stop_flag: &engine_state.stop_flag,
+        pondering: &crate::model::NEVER_PONDERING,
+        pv_nodes: &crate::model::NO_PV_NODES,
+        killer_moves: [None; 2],
+        history_table: &history_table,
+        counter_move: None,
+        start_time: std::time::Instant::now(),
+        target_time: None,
+        root_moves_total: 0,
+        root_moves_searched: 0,
+        root_depth: 0,
+    };
+    let mut probe = board.clone();
+    let mut legal = crate::model::MoveList::new();
+    service.move_gen.generate_valid_moves_list(&mut probe, &mut stats, config, &context, true, &mut legal);
+    legal.as_slice().first().map(|turn| turn.to_algebraic())
+}
+
 /// The legal move of `board` that is written `notation`, if there is one.
 pub(crate) fn find_legal_move(service: &Service, board: &crate::model::Board, notation: &str, config: &Config, engine_state: &EngineState) -> Option<crate::model::Turn> {
     let mut stats = Stats::default();
@@ -1020,6 +1056,19 @@ mod tests {
         broken[0] = crate::model::Turn::new(0, 32, 0, 0, false, 0);
         assert!(super::legal_prefix(&service, &start, &broken, &config, &state).is_empty());
         assert!(super::legal_prefix(&service, &start, &[], &config, &state).is_empty());
+    }
+
+    /// `go infinite` stopped before its first iteration still has to name a move.
+    #[test]
+    fn test_first_ordered_move_is_a_legal_move_or_none() {
+        let service = crate::service::Service::new();
+        let state = engine_state();
+        let config = Config::new();
+        let start = service.fen.set_init_board();
+        let first = super::first_ordered_move(&service, &start, &config, &state).expect("the start position has moves");
+        assert!(super::find_legal_move(&service, &start, &first, &config, &state).is_some(), "{} is not legal", first);
+        let mated = service.fen.set_fen("R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1");
+        assert_eq!(super::first_ordered_move(&service, &mated, &config, &state), None);
     }
 
     #[test]
