@@ -9,6 +9,8 @@ pub enum Aggressiveness {
 
 /// The most root lines `MultiPV` may ask for (`task.md` 8.2).
 pub const MAX_MULTI_PV: usize = 10;
+/// Upper bound of the UCI option `Threads`.
+pub const MAX_THREADS: usize = 64;
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -426,6 +428,12 @@ pub struct Config {
     /// costs a root search, so play is weaker above 1; it is an analysis option. Ships at 1,
     /// where the search and its output are those of a build without the option.
     pub multi_pv: usize,
+    /// UCI `Threads` (Lazy SMP, Matt-Magie step 133): how many threads search a `go`. The first is
+    /// the search of a build without the option - it owns the clock and decides `bestmove`; every
+    /// further one searches the same position on its own tables and meets the others in the
+    /// transposition table only. Ships at 1, where no helper is started and the search tree is
+    /// that of a build without the option. Takes effect at the next `go`.
+    pub threads: usize,
     /// The pawn-structure Correction History (Matt-Magie step 64): the main search and the
     /// Quiescence Search read the static evaluation plus what the search has learned about the
     /// pawn structure, see [`crate::model::CorrectionHistory`].
@@ -706,6 +714,7 @@ impl Config {
             probcut_min_depth: 5,
             ponder: false,
             multi_pv: 1,
+            threads: 1,
             enable_correction_history: true,
             corr_hist_limit: 1024,
             corr_hist_div: 16,
@@ -889,10 +898,10 @@ mod tests {
     /// a fourth has to be a deliberate edit.
     #[test]
     fn test_every_advertised_uci_option_is_accepted() {
-        // `Hash` resizes the transposition table and `Threads` is answered with a log line: both
-        // are handled in the UCI thread before the configuration is consulted. `Aggressiveness`
-        // takes a word rather than a number and is exercised separately below.
-        const HANDLED_ELSEWHERE: [&str; 3] = ["Hash", "Threads", "Aggressiveness"];
+        // `Hash` resizes the transposition table in the UCI thread, before the configuration is
+        // consulted. `Aggressiveness` takes a word rather than a number and is exercised
+        // separately below.
+        const HANDLED_ELSEWHERE: [&str; 2] = ["Hash", "Aggressiveness"];
 
         let defaults = Config::new();
         let mut checked = 0;
@@ -922,7 +931,7 @@ mod tests {
     /// for any arm that parses the value and then drops it.
     #[test]
     fn test_every_advertised_spin_option_changes_the_configuration() {
-        const HANDLED_ELSEWHERE: [&str; 2] = ["Hash", "Threads"];
+        const HANDLED_ELSEWHERE: [&str; 1] = ["Hash"];
 
         let defaults = Config::new();
         let untouched = Config::new();
@@ -992,6 +1001,28 @@ mod tests {
             config.apply_uci_option(spelling, "true");
             assert!(config.rfp_pv_guard, "'{}' must reach the field", spelling);
         }
+    }
+
+    /// Lazy SMP (Matt-Magie step 133): one search thread by default, and the option is clamped to
+    /// what it advertises; a value that is no number changes nothing.
+    #[test]
+    fn test_threads_ships_at_one_and_is_clamped() {
+        let defaults = Config::new();
+        assert_eq!(defaults.threads, 1);
+        let advertised = crate::threads::uci_options(&defaults);
+        assert!(advertised.iter().any(|l| l == &format!("option name Threads type spin default 1 min 1 max {}", MAX_THREADS)),
+                "Threads must be advertised with its real range");
+        for (value, expected) in [("4", 4), ("1", 1), ("0", 1), ("64", 64), ("999", MAX_THREADS), ("x", 1), ("-2", 1)] {
+            for spelling in ["Threads", "threads"] {
+                let mut config = Config::new();
+                assert_eq!(config.apply_uci_option(spelling, value), UciOptionEffect::Stored);
+                assert_eq!(config.threads, expected, "'{}' = '{}'", spelling, value);
+            }
+        }
+        let mut config = Config::new();
+        config.apply_uci_option("Threads", "4");
+        config.apply_uci_option("Threads", "many");
+        assert_eq!(config.threads, 4, "a value that is no number keeps the last one");
     }
 
     /// `task.md` 8.2: MultiPV ships at one line and is clamped to what the option advertises.
@@ -1510,6 +1541,7 @@ impl Config {
             "probcutmindepth" => if let Ok(v) = value.parse::<i32>() { self.probcut_min_depth = v; },
             "ponder" => self.ponder = value.eq_ignore_ascii_case("true"),
             "multipv" => if let Ok(v) = value.trim().parse::<usize>() { self.multi_pv = v.clamp(1, MAX_MULTI_PV); },
+            "threads" => if let Ok(v) = value.trim().parse::<usize>() { self.threads = v.clamp(1, MAX_THREADS); },
             "enablecorrectionhistory" => self.enable_correction_history = value.eq_ignore_ascii_case("true"),
             "corrhistlimit" => if let Ok(v) = value.parse::<i32>() { self.corr_hist_limit = v; },
             "corrhistdiv" => if let Ok(v) = value.parse::<i16>() { self.corr_hist_div = v; },

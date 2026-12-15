@@ -13,7 +13,12 @@ use crate::model::RIP_COULDN_SEND_TO_LOG_BUFFER_QUEUE;
 
 
 pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_command: Receiver<String>) {
-    let service = &Service::new();
+    // Shared with the helper threads of a `go` (Lazy SMP, Matt-Magie step 133).
+    let shared_service = Arc::new(Service::new());
+    let service = &*shared_service;
+    // The search tables of the helper threads, `Threads - 1` of them. Like the main thread's in
+    // `EngineState` they last from one `go` to the next and are cleared by `ucinewgame`.
+    let mut helper_tables: Vec<crate::model::SearchTables> = Vec::new();
     let uci_parser = &service.uci_parser;
     let stdout = &service.stdout;
     let mut game = UciGame::new(service.fen.set_init_board());
@@ -32,6 +37,7 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
             // Killers, history and counter moves persist across the iterative deepening loop
             // and across the moves of a game (`task.md` 23.1); a new game is where they go.
             engine_state.search_tables.lock().unwrap().reset();
+            helper_tables.iter_mut().for_each(crate::model::SearchTables::reset);
             logger.send("Start new Game".to_string()).expect(RIP_COULDN_SEND_TO_LOG_BUFFER_QUEUE);
             continue;
         }
@@ -100,12 +106,19 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
 
                 else if command == "infinite" {
                     crate::search_diag::new_search_generation();
-                    engine_state.zobrist_table.read().unwrap().new_search();
-                    engine_state.zobrist_table.read().unwrap().set_ways(active_config.tt_cluster_size);
+                    // One table for the whole `go` and all of its threads, whatever `setoption
+                    // Hash` does meanwhile.
+                    let go_table = engine_state.zobrist_table.read().unwrap().clone();
+                    go_table.new_search();
+                    go_table.set_ways(active_config.tt_cluster_size);
                     // Matt-Magie step 92: halve the history once for this `go`, not once per iteration.
                     if active_config.history_age_per_go {
                         engine_state.search_tables.lock().unwrap().age();
                     }
+                    let shared = crate::model::SearchShared::of(&engine_state, &go_table);
+                    helper_tables.resize_with(active_config.threads.saturating_sub(1), crate::model::SearchTables::new);
+                    let helpers = crate::smp::Helpers::start(std::mem::take(&mut helper_tables), &game.board,
+                        &active_config, &shared_service, &engine_state, &go_table);
                     let mut best_result: Option<SearchResult> = None;
                     // Score of the last completed iteration, used to seed the aspiration window.
                     let mut prev_score: Option<i16> = None;
@@ -118,7 +131,9 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
 
                         let is_white = game.board.white_to_move;
                         let mut stats = Stats::default();
-                        let search_result = service.search.get_moves(&mut game.board, depth, is_white, &mut stats, &active_config, service, &engine_state, std::time::Instant::now(), None, prev_score);
+                        let search_result = service.search.search(&mut game.board, depth, is_white, &mut stats,
+                            &active_config, service, &shared, &mut engine_state.search_tables.lock().unwrap(),
+                            std::time::Instant::now(), None, prev_score, &[]);
 
                         if search_result.completed {
                             prev_score = Some(search_result.get_eval());
@@ -147,6 +162,7 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
 
                         if engine_state.stop_flag.load(Ordering::SeqCst) { break; }
                     }
+                    helper_tables = helpers.finish(&logger);
                     if let Some(res) = best_result {
                         stdout.write(&format!("bestmove {}", res.get_best_move_algebraic()));
                         game.do_move(&res.get_best_move_algebraic());
@@ -232,12 +248,22 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
 
                         let go_start_time = std::time::Instant::now();
                         crate::search_diag::new_search_generation();
-                        engine_state.zobrist_table.read().unwrap().new_search();
-                        engine_state.zobrist_table.read().unwrap().set_ways(active_config.tt_cluster_size);
+                        // One table for the whole `go` and all of its threads, whatever `setoption
+                        // Hash` does meanwhile.
+                        let go_table = engine_state.zobrist_table.read().unwrap().clone();
+                        go_table.new_search();
+                        go_table.set_ways(active_config.tt_cluster_size);
                         // Matt-Magie step 92: halve the history once for this `go`, not once per iteration.
                         if active_config.history_age_per_go {
                             engine_state.search_tables.lock().unwrap().age();
                         }
+                        let shared = crate::model::SearchShared::of(&engine_state, &go_table);
+                        // Lazy SMP (Matt-Magie step 133): the helpers start here, once the book,
+                        // a forced move and the tablebases have had their say, and search until
+                        // this thread, which alone decides when and what to play, is done.
+                        helper_tables.resize_with(active_config.threads.saturating_sub(1), crate::model::SearchTables::new);
+                        let helpers = crate::smp::Helpers::start(std::mem::take(&mut helper_tables), &game.board,
+                            &active_config, &shared_service, &engine_state, &go_table);
                         let mut best_result: Option<SearchResult> = None;
                         let max_depth = active_config.max_depth;
                         // Score of the last completed iteration, used to seed the aspiration window.
@@ -249,6 +275,8 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                         // depth the clock cuts short leaves empty. And the nodes since `go`, so that a
                         // line's `nodes`, `time` and `nps` never fall from one line to the next.
                         let mut ranked_lines: Vec<SearchResult> = Vec::new();
+                        // The main thread's own nodes since `go`; the helpers count theirs in
+                        // `helpers.nodes()`, and both together are what is reported and limited.
                         let mut go_nodes: usize = 0;
 
 
@@ -259,20 +287,26 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
 
                             logger.send(format!("Start search on level {}", depth)).expect(RIP_COULDN_SEND_TO_LOG_BUFFER_QUEUE);
 
-                            let mut stats = Stats { node_limit: node_budget(time_info.nodes, go_nodes), ..Stats::default() };
+                            let mut stats = Stats {
+                                node_limit: node_budget(time_info.nodes, go_nodes),
+                                node_sharing: helpers.node_sharing(),
+                                ..Stats::default()
+                            };
                             let is_white = game.board.white_to_move;
 
-                            let search_result = service.search.get_moves(
+                            let search_result = service.search.search(
                                 &mut game.board,
                                 depth,
                                 is_white,
                                 &mut stats,
                                 &active_config,
                                 service,
-                                &engine_state,
+                                &shared,
+                                &mut engine_state.search_tables.lock().unwrap(),
                                 go_start_time,
                                 Some(my_thinking_time as i32),
                                 prev_score,
+                                &[],
                             );
                             go_nodes += stats.calculated_nodes;
 
@@ -285,27 +319,28 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                                     let previous = std::mem::take(&mut ranked_lines);
                                     let mut this_depth = vec![search_result.clone()];
                                     report_lines(service, &rank_lines(&this_depth, &previous, lines),
-                                        &since_go(&stats, go_nodes, go_start_time));
+                                        &since_go(&stats, go_nodes + helpers.nodes(), go_start_time));
                                     let seeds: Vec<Option<i16>> = previous.iter().map(|line| Some(line.get_eval())).collect();
                                     let budget = node_budget(time_info.nodes, go_nodes);
                                     service.search.get_further_lines(
                                         &mut game.board, depth, lines, &search_result, &seeds,
-                                        &active_config, service, &engine_state, go_start_time,
+                                        &active_config, service, &shared,
+                                        &mut engine_state.search_tables.lock().unwrap(), go_start_time,
                                         Some(my_thinking_time as i32), &mut |line, line_stats, complete| {
                                             go_nodes += line_stats.calculated_nodes;
                                             if complete {
                                                 this_depth.push(line.clone());
                                                 report_lines(service, &rank_lines(&this_depth, &previous, lines),
-                                                    &since_go(line_stats, go_nodes, go_start_time));
+                                                    &since_go(line_stats, go_nodes + helpers.nodes(), go_start_time));
                                             }
-                                        }, budget);
+                                        }, budget, &helpers.node_sharing());
                                     ranked_lines = rank_lines(&this_depth, &previous, lines);
                                     let mut top = ranked_lines[0].clone();
                                     top.stats = search_result.stats.clone();
                                     top
                                 } else {
                                     service.stdout.write(&service.uci_parser.get_info_str(
-                                        &search_result, &since_go(&stats, go_nodes, go_start_time)));
+                                        &search_result, &since_go(&stats, go_nodes + helpers.nodes(), go_start_time)));
                                     search_result.clone()
                                 };
                                 prev_score = Some(top.get_eval());
@@ -353,7 +388,7 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                                     // The move played is reported before `bestmove`, so the last
                                     // `info` always names it (`task.md` 8.2).
                                     report_lines(service, &interrupted_ranking(&search_result, &ranked_lines, lines),
-                                        &since_go(&stats, go_nodes, go_start_time));
+                                        &since_go(&stats, go_nodes + helpers.nodes(), go_start_time));
                                     best_result = Some(search_result.clone());
                                 }
                             }
@@ -369,6 +404,10 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                                 }
                             }
                         }
+
+                        // Before anything is answered, and before the wait for `ponderhit`: no
+                        // helper outlives the search it belongs to.
+                        helper_tables = helpers.finish(&logger);
 
                         if let Some(res) = best_result {
                             let reply = ponder_move(service, &game.board, &res, &active_config, &engine_state);
@@ -580,7 +619,7 @@ fn is_playable_book_move(service: &Service, board: &crate::model::Board, book_mo
 }
 
 /// The legal move of `board` that is written `notation`, if there is one.
-fn find_legal_move(service: &Service, board: &crate::model::Board, notation: &str, config: &Config, engine_state: &EngineState) -> Option<crate::model::Turn> {
+pub(crate) fn find_legal_move(service: &Service, board: &crate::model::Board, notation: &str, config: &Config, engine_state: &EngineState) -> Option<crate::model::Turn> {
     let mut stats = Stats::default();
     let history_table = [[[0i32; 64]; 64]; 2];
     let zobrist_table = engine_state.zobrist_table.read().unwrap().clone();
@@ -612,7 +651,7 @@ fn find_legal_move(service: &Service, board: &crate::model::Board, notation: &st
 /// to tell the next iteration which positions lie on it, and replaying such a move would run a
 /// board that never was. With several search threads writing the table this is no longer a
 /// matter of one key in 2^64 alone, so the replay stops there (Lazy SMP, Matt-Magie step 133).
-fn legal_prefix(service: &Service, board: &crate::model::Board, line: &[crate::model::Turn], config: &Config, engine_state: &EngineState) -> Vec<crate::model::Turn> {
+pub(crate) fn legal_prefix(service: &Service, board: &crate::model::Board, line: &[crate::model::Turn], config: &Config, engine_state: &EngineState) -> Vec<crate::model::Turn> {
     let mut position = board.clone();
     let mut legal = Vec::with_capacity(line.len());
     for turn in line {

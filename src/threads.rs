@@ -29,7 +29,7 @@ pub fn uci_options(defaults: &Config) -> Vec<String> {
     vec![
         format!("option name Hash type spin default {} min 1 max 1024",
             defaults.max_zobrist_hash_entries * 16 / (1024 * 1024)),
-        "option name Threads type spin default 1 min 1 max 8".to_string(),
+        format!("option name Threads type spin default {} min 1 max {}", defaults.threads, crate::config::MAX_THREADS),
         format!("option name Move Overhead type spin default {} min 0 max 5000", defaults.move_overhead),
         format!("option name Ponder type check default {}", defaults.ponder),
         format!("option name MultiPV type spin default {} min 1 max {}", defaults.multi_pv, crate::config::MAX_MULTI_PV),
@@ -291,16 +291,6 @@ pub fn uci_command_processor(
                             stdout.write(&format!("info string {}", crate::nnue_service::describe_net(&active_model_path)));
                         }
                         tx_game_command.send(uci_token.clone()).ok();
-                    } else if token_lower.contains("name threads") && token_lower.contains("value") {
-                        let parts: Vec<&str> = uci_token.split_whitespace().collect();
-                        if let Some(val_str) = parts.last() {
-                            if let Ok(threads) = val_str.parse::<i32>() {
-                                if threads > 0 {
-                                    logger.send(format!("Single-threaded engine. Ignoring setoption threads to {}", threads))
-                                        .expect(RIP_COULDN_SEND_TO_LOG_BUFFER_QUEUE);
-                                }
-                            }
-                        }
                     } else if token_lower.contains("name hash") && token_lower.contains("value") {
                         let parts: Vec<&str> = uci_token.split_whitespace().collect();
                         if let Some(val_str) = parts.last() {
@@ -478,6 +468,15 @@ mod tests {
     fn a_new_model_path_is_still_forwarded_to_the_game_thread() {
         let (state, _log) = engine_state();
         let token = "setoption name NnueModelPath value eval_models/quantised.bin";
+        assert_eq!(process(state, &[token]), vec![token.to_string()]);
+    }
+
+    /// Lazy SMP (Matt-Magie step 133): `Threads` is an option of the game thread like any other.
+    /// It used to be answered here with a log line and dropped.
+    #[test]
+    fn test_threads_is_forwarded_to_the_game_thread() {
+        let (state, _log) = engine_state();
+        let token = "setoption name Threads value 4";
         assert_eq!(process(state, &[token]), vec![token.to_string()]);
     }
 

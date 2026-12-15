@@ -108,40 +108,67 @@ impl SearchService {
         prev_score: Option<i16>,
         excluded: &[Turn],
     ) -> SearchResult {
+        // Killers, history and counter moves live in `EngineState` and persist across the
+        // iterative deepening loop, so the depth-8 search inherits what depth 7 learned about
+        // this position instead of starting from an empty table. `task.md` 23.1 on `master`.
+        // The lock is taken once per call and never on a search path; whoever searches through
+        // this entry point - the start-up benchmark, `test`, datagen - searches on one thread.
+        let table = engine_state.zobrist_table.read().unwrap().clone();
+        let shared = crate::model::SearchShared::of(engine_state, &table);
+        let mut tables = engine_state.search_tables.lock().unwrap();
+        self.search(board, depth, white, stats, config, service, &shared, &mut tables,
+            start_time, target_time, prev_score, excluded)
+    }
+
+    /// One iterative deepening iteration on the calling thread: what [`Self::get_moves_excluding`]
+    /// runs, with everything the search shares or keeps between iterations handed in instead of
+    /// read from `EngineState`.
+    ///
+    /// `shared` is what the search threads of one `go` have in common (Lazy SMP, Matt-Magie step
+    /// 133): the transposition table, the principal variation, and the stop flag this thread
+    /// obeys. `tables` is the thread's own: killers, history, counter moves, correction history
+    /// and the node buffers. Two threads never search with the same `tables`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        board: &mut Board,
+        depth: i32,
+        white: bool,
+        stats: &mut Stats,
+        config: &Config,
+        service: &Service,
+        shared: &crate::model::SearchShared,
+        tables: &mut crate::model::SearchTables,
+        start_time: std::time::Instant,
+        target_time: Option<i32>,
+        prev_score: Option<i16>,
+        excluded: &[Turn],
+    ) -> SearchResult {
         let prof_start = crate::nnue_prof::cycles();
         let mut search_config = config.clone();
         search_config.pre_sort_moves = false;
         let config = &search_config;
-        let logger = engine_state.log_sender.clone();
+        let logger = shared.log_sender.clone();
 
         // Always ensure that WhiteGivesCheck and BlackGivesCheck are initialized in local_map
                 
         // Repetitions strictly inside this search are draws at their second occurrence.
         board.search_root_len = board.history_len;
 
-        let current_zobrist_table = engine_state.zobrist_table.read().unwrap().clone();
-        let zobrist_table = &*current_zobrist_table;
-        let stop_flag = &engine_state.stop_flag;
+        let zobrist_table = shared.zobrist_table;
+        let stop_flag = shared.stop_flag;
         // The variation changes between two iterations only, so the search follows a copy of its own.
-        let pv_nodes = &crate::model::PvNodes::of(&engine_state.pv_nodes);
+        let pv_nodes = &crate::model::PvNodes::of(shared.pv_nodes);
 
-        // Killers, history and counter moves live in `EngineState` and persist across the
-        // iterative deepening loop, so the depth-8 search inherits what depth 7 learned about
-        // this position instead of starting from an empty table. `task.md` 23.1 on `master`.
-        //
         // The history is halved on entry, so an entry that stopped earning cutoffs decays
         // instead of holding its rank until the global overflow pass happens to fire. This is
         // one iterative deepening iteration, not one `go`, so that halving runs once per depth
         // -- see `SearchTables::age` -- unless `history_age_per_go` moves it to the start of the
-        // `go` in `game_handler` (Matt-Magie step 92 on `master`, step 93 here). The lock is taken
-        // once per call and never on a search path: the engine is single-threaded by construction,
-        // `threads.rs` rejects `setoption Threads`.
-        let mut search_tables = engine_state.search_tables.lock().unwrap();
+        // `go` in `game_handler` (Matt-Magie step 92 on `master`, step 93 here).
         // A further `MultiPV` line is the same iteration again, which has already aged them.
         if !config.history_age_per_go && excluded.is_empty() {
-            search_tables.age();
+            tables.age();
         }
-        let tables = &mut *search_tables;
         let killer_moves = &mut *tables.killer_moves;
         let history_table = &mut *tables.history_table;
         let correction_history = &mut tables.correction_history;
@@ -150,7 +177,7 @@ impl SearchService {
         let mut context = SearchContext {
             zobrist_table,
             stop_flag,
-            pondering: &engine_state.pondering,
+            pondering: shared.pondering,
             pv_nodes,
             killer_moves: [None; 2],
             history_table: &*history_table,
@@ -491,7 +518,9 @@ impl SearchService {
     /// complete. Each comes with its own statistics. `on_line` sees every line searched, as soon as
     /// it ends, with its statistics and whether it completed, so the caller can report the ranking
     /// line by line and count the nodes of an interrupted one too. `node_budget` is what `go nodes`
-    /// leaves for all of them together, in visited positions.
+    /// leaves for all of them together, in visited positions, and `node_sharing` what the helper
+    /// threads of the `go` count towards it. `shared` and `tables` as in [`Self::search`].
+    #[allow(clippy::too_many_arguments)]
     pub fn get_further_lines(
         &self,
         board: &mut Board,
@@ -501,11 +530,13 @@ impl SearchService {
         prev_scores: &[Option<i16>],
         config: &Config,
         service: &Service,
-        engine_state: &Arc<EngineState>,
+        shared: &crate::model::SearchShared,
+        tables: &mut crate::model::SearchTables,
         start_time: std::time::Instant,
         target_time: Option<i32>,
         on_line: &mut dyn FnMut(&SearchResult, &Stats, bool),
         node_budget: Option<usize>,
+        node_sharing: &crate::model::NodeSharing,
     ) -> Vec<(SearchResult, Stats)> {
         let mut visited = 0;
         let white = board.white_to_move;
@@ -517,11 +548,12 @@ impl SearchService {
             }
             let mut stats = Stats {
                 node_limit: node_budget.map(|budget| budget.saturating_sub(visited)),
+                node_sharing: node_sharing.clone(),
                 ..Stats::default()
             };
             let seed = prev_scores.get(k).copied().flatten();
-            let result = self.get_moves_excluding(board, depth, white, &mut stats, config, service,
-                engine_state, start_time, target_time, seed, &excluded);
+            let result = self.search(board, depth, white, &mut stats, config, service,
+                shared, tables, start_time, target_time, seed, &excluded);
             let best = result.variants.first().and_then(|v| v.best_move);
             let complete = result.completed && best.is_some();
             visited += stats.calculated_nodes;
@@ -1430,10 +1462,7 @@ impl SearchService {
                     continue;
                 }
 
-                if stats.calculated_nodes & 1023 == 0
-                    && (context.out_of_time(context.root_moves_searched, context.root_moves_total)
-                        || stats.past_node_limit())
-                {
+                if stats.calculated_nodes & 1023 == 0 && context.limit_reached(stats) {
                     context.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
 
@@ -1688,10 +1717,7 @@ impl SearchService {
                     static_eval + futility_margin <= alpha
                 };
 
-            if stats.calculated_nodes & 1023 == 0
-                && (context.out_of_time(context.root_moves_searched, context.root_moves_total)
-                    || stats.past_node_limit())
-            {
+            if stats.calculated_nodes & 1023 == 0 && context.limit_reached(stats) {
                 context.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
@@ -2326,10 +2352,7 @@ impl SearchService {
                 continue;
             }
 
-            if stats.calculated_nodes & 1023 == 0
-                && (context.out_of_time(context.root_moves_searched, context.root_moves_total)
-                    || stats.past_node_limit())
-            {
+            if stats.calculated_nodes & 1023 == 0 && context.limit_reached(stats) {
                 context.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if context.stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -6082,9 +6105,12 @@ mod tests {
         let first = service.search.get_moves(&mut board, depth, white, &mut stats, &config,
             &service, &state, std::time::Instant::now(), None, None);
         let mut reported = 0;
+        let table = state.zobrist_table.read().unwrap().clone();
+        let shared = crate::model::SearchShared::of(&state, &table);
         let further = service.search.get_further_lines(&mut board, depth, lines, &first, &[],
-            &config, &service, &state, std::time::Instant::now(), None,
-            &mut |_, _, complete| if complete { reported += 1 }, None);
+            &config, &service, &shared, &mut state.search_tables.lock().unwrap(),
+            std::time::Instant::now(), None,
+            &mut |_, _, complete| if complete { reported += 1 }, None, &crate::model::NodeSharing::Alone);
         assert_eq!(reported, further.len(), "every returned line was reported as it completed");
         assert_eq!(service.fen.get_fen(&board), fen, "the lines leave the board as they found it");
         (first, further.into_iter().map(|(result, _)| result).collect())

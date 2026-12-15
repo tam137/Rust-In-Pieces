@@ -22,6 +22,7 @@ pub mod pst;
 pub mod search_diag;
 pub mod search_service;
 pub mod service;
+pub mod smp;
 pub mod stdout_wrapper;
 pub mod syzygy;
 pub mod threads;

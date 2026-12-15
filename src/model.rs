@@ -279,6 +279,69 @@ pub struct SearchContext<'a> {
     pub root_depth: i32,
 }
 
+/// What the search threads of one `go` have in common (Lazy SMP, Matt-Magie step 133), and all a
+/// search reads beyond its own tables.
+///
+/// The main thread of a `go` and its helpers share the transposition table and the principal
+/// variation of the last completed iteration. They do not share the stop flag: the main thread
+/// obeys the engine's, which the clock, a node limit and UCI `stop` set, while the helpers obey a
+/// flag of their own that the main thread sets once it is done - the engine's flag also ends the
+/// wait for `ponderhit`, so the main thread cannot raise it just to send its helpers home.
+pub struct SearchShared<'a> {
+    pub zobrist_table: &'a ZobristTable,
+    pub stop_flag: &'a AtomicBool,
+    /// [`EngineState::pondering`] for the thread that watches the clock, [`NEVER_PONDERING`] else.
+    pub pondering: &'a AtomicBool,
+    pub pv_nodes: &'a std::sync::Mutex<std::collections::HashMap<u64, Turn>>,
+    pub log_sender: &'a std::sync::mpsc::Sender<String>,
+}
+
+impl<'a> SearchShared<'a> {
+    /// What the thread that owns the clock searches with: the engine's flags and `zobrist_table`,
+    /// which the caller holds for as long as the search runs.
+    pub fn of(engine_state: &'a EngineState, zobrist_table: &'a ZobristTable) -> Self {
+        SearchShared {
+            zobrist_table,
+            stop_flag: &engine_state.stop_flag,
+            pondering: &engine_state.pondering,
+            pv_nodes: &engine_state.pv_nodes,
+            log_sender: &engine_state.log_sender,
+        }
+    }
+}
+
+/// The positions the helper threads of one `go` have visited (Lazy SMP, Matt-Magie step 133). The
+/// helpers add to it in blocks, where they would check a clock; the main thread reads it for
+/// `info nodes` and for `go nodes`. On a cache line of its own: next to anything a search reads
+/// at every node, each block added would cost every other thread a cache miss.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub struct SharedNodes(std::sync::atomic::AtomicU64);
+
+impl SharedNodes {
+    #[inline]
+    pub fn add(&self, nodes: usize) {
+        self.0.fetch_add(nodes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) as usize
+    }
+}
+
+/// How a search's node count relates to the other search threads of its `go`.
+#[derive(Debug, Default, Clone)]
+pub enum NodeSharing {
+    /// The only search thread: its own count is all there is.
+    #[default]
+    Alone,
+    /// The main thread: `go nodes` counts what the helpers have published as well.
+    Main(std::sync::Arc<SharedNodes>),
+    /// A helper thread: publishes its own count, of which `published` are already added.
+    Helper { counter: std::sync::Arc<SharedNodes>, published: usize },
+}
+
 /// The pondering flag of every search context that does not belong to a `go` search: move
 /// generation, book probes, tests. Nothing stores to it.
 pub static NEVER_PONDERING: AtomicBool = AtomicBool::new(false);
@@ -301,6 +364,14 @@ impl SearchContext<'_> {
             dynamic_target = (target * 13) / 10;
         }
         self.start_time.elapsed().as_millis() as i32 >= dynamic_target
+    }
+
+    /// The check the search makes every 1024 visited positions: whether the clock has run out or
+    /// `go nodes` is used up. A helper thread has neither and publishes its node count here.
+    #[inline]
+    pub fn limit_reached(&self, stats: &mut Stats) -> bool {
+        stats.publish_nodes();
+        self.out_of_time(self.root_moves_searched, self.root_moves_total) || stats.past_node_limit()
     }
 }
 
@@ -1555,6 +1626,8 @@ pub struct Stats {
     pub node_limit: Option<usize>,
     /// Positions answered by a Syzygy table (Matt-Magie step 121).
     pub tb_hits: u64,
+    /// Lazy SMP: whether other threads search for the same `go`, see [`NodeSharing`].
+    pub node_sharing: NodeSharing,
 }
 
 impl Stats {
@@ -1575,13 +1648,34 @@ impl Stats {
             logging: Vec::default(),
             node_limit: None,
             tb_hits: 0,
+            node_sharing: NodeSharing::Alone,
          }
     }
 
-    /// Whether the search has visited as many positions as `go nodes` allows.
+    /// Whether the search has visited as many positions as `go nodes` allows, the positions the
+    /// helper threads have published included.
     #[inline(always)]
     pub fn past_node_limit(&self) -> bool {
-        self.node_limit.is_some_and(|limit| self.calculated_nodes >= limit)
+        self.node_limit.is_some_and(|limit| self.calculated_nodes + self.helper_nodes() >= limit)
+    }
+
+    /// What the helper threads of the `go` have visited, as far as they have published it.
+    #[inline]
+    pub fn helper_nodes(&self) -> usize {
+        match &self.node_sharing {
+            NodeSharing::Main(counter) => counter.get(),
+            _ => 0,
+        }
+    }
+
+    /// On a helper thread: adds the positions visited since the last call to the count the main
+    /// thread reads. Nothing on any other thread.
+    #[inline]
+    pub fn publish_nodes(&mut self) {
+        if let NodeSharing::Helper { counter, published } = &mut self.node_sharing {
+            counter.add(self.calculated_nodes - *published);
+            *published = self.calculated_nodes;
+        }
     }
 
     pub fn add_log(&mut self, msg: String) {
