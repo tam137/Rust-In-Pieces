@@ -253,10 +253,47 @@ pub fn advise_huge_pages(ptr: *const u8, len: usize) {
     }
 }
 
+/// One slot of the table: two words that several search threads read and write without a lock.
+///
+/// The first word is not the key but `key ^ data` (Lazy SMP, Matt-Magie step 133). Two threads
+/// that store into one slot at the same time can leave the first word of one store beside the
+/// data word of the other; decoded, such a pair yields a key that is neither position's, so no
+/// probe accepts it. Storing the plain key, guarded by writing `!key` first, was safe against one
+/// writer only: with two, key A could end up beside the data of B, and a probe of A read B's
+/// bound and move. With one thread both schemes hold exactly the same entries.
 #[derive(Debug)]
 pub struct AtomicEntry {
-    pub key: std::sync::atomic::AtomicU64,
-    pub data: std::sync::atomic::AtomicU64,
+    keyed: std::sync::atomic::AtomicU64,
+    data: std::sync::atomic::AtomicU64,
+}
+
+impl AtomicEntry {
+    fn new(key: u64, data: u64) -> Self {
+        Self {
+            keyed: std::sync::atomic::AtomicU64::new(key ^ data),
+            data: std::sync::atomic::AtomicU64::new(data),
+        }
+    }
+
+    /// The key and the data word of the slot. A pair two stores were mixed into decodes to a key
+    /// nobody stored.
+    #[inline(always)]
+    fn load(&self) -> (u64, u64) {
+        let data = self.data.load(std::sync::atomic::Ordering::Relaxed);
+        (self.keyed.load(std::sync::atomic::Ordering::Relaxed) ^ data, data)
+    }
+
+    #[inline(always)]
+    fn store(&self, key: u64, data: u64) {
+        self.data.store(data, std::sync::atomic::Ordering::Relaxed);
+        self.keyed.store(key ^ data, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The data word alone, for what reads the depth or the generation of a slot whatever its key.
+    #[inline(always)]
+    fn data(&self) -> u64 {
+        self.data.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Where `insert_entry` writes the search generation into an entry's data word: the six bits above
@@ -308,10 +345,7 @@ impl ZobristTable {
         let default_key = default_entry.key;
         let default_data = default_entry.pack();
         for _ in 0..cluster_count {
-            clusters.push(Cluster(std::array::from_fn(|_| AtomicEntry {
-                key: std::sync::atomic::AtomicU64::new(default_key),
-                data: std::sync::atomic::AtomicU64::new(default_data),
-            })));
+            clusters.push(Cluster(std::array::from_fn(|_| AtomicEntry::new(default_key, default_data))));
         }
         Self {
             clusters,
@@ -361,9 +395,8 @@ impl ZobristTable {
         let slots = self.slots();
         let used = if self.clustered() { slots.len() } else { self.len };
         for i in (0..used).step_by(step.max(1)) {
-            let slot = &slots[i];
-            let entry = TranspositionEntry::unpack(slot.key.load(std::sync::atomic::Ordering::Relaxed),
-                slot.data.load(std::sync::atomic::Ordering::Relaxed));
+            let (key, data) = slots[i].load();
+            let entry = TranspositionEntry::unpack(key, data);
             if entry.depth == -1 {
                 empty += 1;
             } else {
@@ -434,24 +467,16 @@ impl ZobristTable {
         slots[start..start + ways].iter().find_map(|slot| Self::read_slot(slot, hash))
     }
 
-    /// The entry in `slot` if it holds `hash`, read twice around the data word so a torn read by
-    /// another thread is rejected.
+    /// The entry in `slot` if it holds `hash`. A slot two threads stored into at once decodes to
+    /// neither key and is passed over, see [`AtomicEntry`].
     #[inline(always)]
     fn read_slot(slot: &AtomicEntry, hash: u64) -> Option<TranspositionEntry> {
-        let key1 = slot.key.load(std::sync::atomic::Ordering::Acquire);
-        if key1 != hash {
+        let (key, data) = slot.load();
+        if key != hash {
             return None;
         }
-        let data = slot.data.load(std::sync::atomic::Ordering::Relaxed);
-        let key2 = slot.key.load(std::sync::atomic::Ordering::Acquire);
-
-        if key1 == key2 {
-            let entry = TranspositionEntry::unpack(key1, data);
-            if entry.depth != -1 {
-                return Some(entry);
-            }
-        }
-        None
+        let entry = TranspositionEntry::unpack(key, data);
+        (entry.depth != -1).then_some(entry)
     }
 
     /// Searches since the entry `data` was stored, from the 6-bit generation, across its wrap.
@@ -469,8 +494,7 @@ impl ZobristTable {
         let index = self.slot_index(hash);
         let slot = &self.slots()[index];
 
-        let key1 = slot.key.load(std::sync::atomic::Ordering::Relaxed);
-        let data1 = slot.data.load(std::sync::atomic::Ordering::Relaxed);
+        let (key1, data1) = slot.load();
         let existing = TranspositionEntry::unpack(key1, data1);
 
         // Replacement policy:
@@ -511,8 +535,8 @@ impl ZobristTable {
         let slots = &self.slots()[start..start + CLUSTER_SLOTS];
 
         for (offset, slot) in slots.iter().enumerate() {
-            let data = slot.data.load(std::sync::atomic::Ordering::Relaxed);
-            let existing = TranspositionEntry::unpack(slot.key.load(std::sync::atomic::Ordering::Relaxed), data);
+            let (key, data) = slot.load();
+            let existing = TranspositionEntry::unpack(key, data);
             if existing.depth != -1 && existing.key == hash {
                 let should_replace = entry.depth >= existing.depth || self.age(data) != 0;
                 #[cfg(feature = "search-diag")]
@@ -526,7 +550,7 @@ impl ZobristTable {
 
         let mut victim: Option<(usize, i32)> = None;
         for (offset, slot) in slots.iter().enumerate() {
-            let data = slot.data.load(std::sync::atomic::Ordering::Relaxed);
+            let data = slot.data();
             let depth = ((data >> 32) & 0xFF) as u8 as i8;
             let worth = if depth == -1 {
                 i32::MIN
@@ -544,16 +568,14 @@ impl ZobristTable {
 
         #[cfg(feature = "search-diag")]
         if victim.is_none() {
-            let slot = &slots[0];
-            let existing = TranspositionEntry::unpack(slot.key.load(std::sync::atomic::Ordering::Relaxed),
-                slot.data.load(std::sync::atomic::Ordering::Relaxed));
+            let (key, data) = slots[0].load();
+            let existing = TranspositionEntry::unpack(key, data);
             self.diag_store(start, &existing, &entry, hash, false);
         }
 
         if let Some((offset, _)) = victim {
-            let slot = &slots[offset];
-            let existing = TranspositionEntry::unpack(slot.key.load(std::sync::atomic::Ordering::Relaxed),
-                slot.data.load(std::sync::atomic::Ordering::Relaxed));
+            let (key, data) = slots[offset].load();
+            let existing = TranspositionEntry::unpack(key, data);
             #[cfg(feature = "search-diag")]
             self.diag_store(start + offset, &existing, &entry, hash, true);
             self.write_slot(start + offset, &existing, entry, hash);
@@ -598,12 +620,8 @@ impl ZobristTable {
                 entry.static_eval = existing.static_eval;
             }
         }
-        // Invalidate the key before writing data to prevent a "torn read" by another thread.
-        slot.key.store(!hash, std::sync::atomic::Ordering::Release);
         let generation = self.generation.load(std::sync::atomic::Ordering::Relaxed) & GENERATION_MASK;
-        slot.data.store(entry.pack() | (generation << GENERATION_SHIFT), std::sync::atomic::Ordering::Release);
-        // Restore the correct key after data is written.
-        slot.key.store(hash, std::sync::atomic::Ordering::Release);
+        slot.store(hash, entry.pack() | (generation << GENERATION_SHIFT));
     }
 
     /// Starts the next search generation; called once per `go`.
@@ -620,7 +638,7 @@ impl ZobristTable {
         let current = self.generation.load(std::sync::atomic::Ordering::Relaxed) & GENERATION_MASK;
         let used = self.slots()[..sample].iter()
             .filter(|slot| {
-                let data = slot.data.load(std::sync::atomic::Ordering::Relaxed);
+                let data = slot.data();
                 let depth = ((data >> 32) & 0xFF) as u8 as i8;
                 depth != -1 && (data >> GENERATION_SHIFT) & GENERATION_MASK == current
             })
@@ -631,8 +649,7 @@ impl ZobristTable {
     pub fn _size(&self) -> usize {
         self.slots().iter()
             .map(|slot| {
-                let key = slot.key.load(std::sync::atomic::Ordering::Relaxed);
-                let data = slot.data.load(std::sync::atomic::Ordering::Relaxed);
+                let (key, data) = slot.load();
                 TranspositionEntry::unpack(key, data)
             })
             .filter(|e| e.depth != -1)
@@ -651,8 +668,7 @@ impl ZobristTable {
         let default_key = default_entry.key;
         let default_data = default_entry.pack();
         for slot in self.slots() {
-            slot.key.store(default_key, std::sync::atomic::Ordering::Relaxed);
-            slot.data.store(default_data, std::sync::atomic::Ordering::Relaxed);
+            slot.store(default_key, default_data);
         }
     }
 }
@@ -1091,6 +1107,66 @@ mod tests {
     }
 
 
+    /// Lazy SMP (Matt-Magie step 133): several search threads store into one table. Whatever two
+    /// writers do to one slot, a probe answers with the data that was stored under the probed key,
+    /// or not at all - never with the bound, the move or the depth of another position.
+    #[test]
+    fn a_probe_never_answers_with_the_data_of_another_key() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        // Everything in the entry is a function of the key, so a mixed entry shows.
+        fn entry_for(key: u64) -> TranspositionEntry {
+            TranspositionEntry {
+                key,
+                eval: (key >> 48) as i16,
+                best_move: (key >> 32) as u16 | 1,
+                depth: 1 + (key & 0x3F) as i8,
+                entry_type: TranspositionType::LowerBound,
+                static_eval: ((key >> 16) as i16).max(NO_STATIC_EVAL + 1),
+            }
+        }
+        fn check(table: &ZobristTable, key: u64) {
+            if let Some(found) = table.get_entry(key) {
+                let stored = entry_for(key);
+                assert_eq!((found.key, found.eval, found.best_move, found.depth, found.static_eval),
+                    (stored.key, stored.eval, stored.best_move, stored.depth, stored.static_eval),
+                    "the probe of {key:#x} returned another key's data");
+            }
+        }
+        let keys: Vec<u64> = (1..=8u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+
+        for ways in [1, CLUSTER_SLOTS] {
+            // One slot, or one cluster: every store of every writer lands in the same place.
+            let table = Arc::new(ZobristTable::with_capacity(1));
+            table.set_ways(ways);
+            let stop = Arc::new(AtomicBool::new(false));
+            let writers: Vec<_> = (0..2).map(|writer| {
+                let (table, stop, keys) = (Arc::clone(&table), Arc::clone(&stop), keys.clone());
+                thread::spawn(move || {
+                    let own: Vec<u64> = keys.iter().copied().skip(writer).step_by(2).collect();
+                    let mut i = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let key = own[i % own.len()];
+                        table.insert_entry(key, entry_for(key));
+                        check(&table, key);
+                        i += 1;
+                    }
+                })
+            }).collect();
+            for _ in 0..400_000 {
+                for &key in &keys {
+                    check(&table, key);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for writer in writers {
+                writer.join().expect("a writer found another key's data");
+            }
+        }
+    }
+
     #[test]
     fn zobrist_clear_resets_key_and_data_test() {
         let table = ZobristTable::with_capacity(2);
@@ -1374,7 +1450,7 @@ mod tests {
             table.new_search();
         }
         table.insert_entry(C1[0], entry(C1[0], 0, 9, TranspositionType::Exact));
-        let data = table.slots()[table.cluster_start(C1[0])].data.load(std::sync::atomic::Ordering::Relaxed);
+        let data = table.slots()[table.cluster_start(C1[0])].data();
         assert_eq!(table.age(data), 0);
         table.new_search();
         assert_eq!(table.age(data), 1, "generation 63, then 0: one search ago");
@@ -1386,7 +1462,7 @@ mod tests {
         table.set_ways(1);
         table.insert_entry(C1[0], entry(C1[0], 0, 3, TranspositionType::Exact));
         let slot = &table.slots()[table.slot_index(C1[0])];
-        assert_eq!(slot.key.load(std::sync::atomic::Ordering::Relaxed), C1[0], "stored in its own slot");
+        assert_eq!(slot.load().0, C1[0], "stored in its own slot");
         let clustered = clustered_table();
         for &key in &C1[..4] {
             clustered.insert_entry(key, entry(key, 0, 3, TranspositionType::Exact));
