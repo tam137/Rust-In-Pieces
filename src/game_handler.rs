@@ -122,6 +122,10 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                     let mut best_result: Option<SearchResult> = None;
                     // Score of the last completed iteration, used to seed the aspiration window.
                     let mut prev_score: Option<i16> = None;
+                    // Nodes and time are reported since `go`, over all threads, as in a timed
+                    // search; this path used to report each iteration on its own.
+                    let go_start_time = std::time::Instant::now();
+                    let mut go_nodes: usize = 0;
                     for depth in 2..100 {
                         if engine_state.stop_flag.load(Ordering::SeqCst) {
                             break;
@@ -134,11 +138,13 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                         let search_result = service.search.search(&mut game.board, depth, is_white, &mut stats,
                             &active_config, service, &shared, &mut engine_state.search_tables.lock().unwrap(),
                             std::time::Instant::now(), None, prev_score, &[]);
+                        go_nodes += stats.calculated_nodes;
 
                         if search_result.completed {
                             prev_score = Some(search_result.get_eval());
                             best_result = Some(search_result.clone());
-                            service.stdout.write(&service.uci_parser.get_info_str(&search_result, &stats));
+                            service.stdout.write(&service.uci_parser.get_info_str(
+                                &search_result, &since_go(&stats, go_nodes + helpers.nodes(), go_start_time)));
 
                             let mut stats_calc = stats.clone();
                             stats_calc.calculate();

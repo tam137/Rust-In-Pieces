@@ -103,6 +103,27 @@ def check_node_limit(engine, threads, limit=100_000):
     print(f"ok: go nodes {limit} stays within {slack} nodes of its limit")
 
 
+def check_infinite_reports_since_go(engine):
+    """`go infinite` reports nodes and time since `go`, over all threads: both only ever grow."""
+    engine.send("ucinewgame")
+    ready(engine)
+    engine.send(f"position fen {MIDGAME}")
+    engine.send("go infinite")
+    time.sleep(0.5)
+    engine.send("stop")
+    _, seen, _ = bestmove(engine, "stop after go infinite", 10)
+    info = [line for line in seen if line.startswith("info depth") and NODES.search(line)]
+    nodes = [int(NODES.search(line).group(1)) for line in info]
+    times = [int(re.search(r"\btime (\d+)", line).group(1)) for line in info]
+    if len(info) < 3:
+        raise Failure("go infinite: fewer than three info lines in half a second", seen)
+    if nodes != sorted(nodes) or times != sorted(times):
+        raise Failure("go infinite: nodes or time fall from one info line to the next", seen)
+    if times[-1] < 100:
+        raise Failure(f"go infinite: last info after {times[-1]} ms of a 500 ms search", seen)
+    print(f"ok: go infinite counts from go, {nodes[-1]} nodes after {times[-1]} ms")
+
+
 def check_stop(engine, stop_ms):
     worst = 0.0
     for delay in [0.0, 0.001, 0.01, 0.05, 0.3] * 4:
@@ -205,6 +226,7 @@ def run(args):
 
         check_searches(engine, load_positions(args.openings, args.positions))
         check_node_limit(engine, args.threads)
+        check_infinite_reports_since_go(engine)
         check_stop(engine, args.stop_ms)
         check_ponder(engine, args.stop_ms)
         check_cycles(engine, args.cycles)
