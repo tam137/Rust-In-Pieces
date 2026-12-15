@@ -76,7 +76,7 @@ Rust-In-Pieces fully adheres to the standard Universal Chess Interface (UCI) pro
 | **`stop`** | None | Immediately halts the search thread and returns the best move found. | `stop` |
 | **`quit`** | None | Safely terminates the engine execution. | `quit` |
 | **`debug`** | `[on \| off]` | Toggles verbose engine logging. Writes log files to `rust-in-piece-<version>.log`. | `debug on` |
-| **`setoption`** | `name <Option> value <v>` | Configure option variables (e.g., `BookFile`, `OwnBook`, `Move Overhead`, `Aggressiveness`). *(Note: Threads config is supported but prints single-threaded capability warnings)*. | `setoption name BookFile value /path/to/book.bin` |
+| **`setoption`** | `name <Option> value <v>` | Configure option variables (e.g., `BookFile`, `OwnBook`, `Move Overhead`, `Aggressiveness`). `Threads` (1 to 64, default 1) sets how many threads search a `go`: one searches as a single-threaded build does and decides the move, the others search the same position on tables of their own and share the transposition table (Lazy SMP). | `setoption name BookFile value /path/to/book.bin` |
 | **`test`** | None | Triggers internal diagnostic checks, speed performance tests, and timing benchmarks. | `test` |
 
 ### Key UCI Options
