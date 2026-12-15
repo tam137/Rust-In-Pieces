@@ -3411,7 +3411,7 @@ pub(crate) mod tests {
         let config = Config::for_tests();
         let zobrist_table = crate::zobrist::ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = crate::model::SearchContext {
             zobrist_table: &zobrist_table,

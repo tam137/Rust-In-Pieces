@@ -122,7 +122,8 @@ impl SearchService {
         let current_zobrist_table = engine_state.zobrist_table.read().unwrap().clone();
         let zobrist_table = &*current_zobrist_table;
         let stop_flag = &engine_state.stop_flag;
-        let pv_nodes = &engine_state.pv_nodes;
+        // The variation changes between two iterations only, so the search follows a copy of its own.
+        let pv_nodes = &crate::model::PvNodes::of(&engine_state.pv_nodes);
 
         // Killers, history and counter moves live in `EngineState` and persist across the
         // iterative deepening loop, so the depth-8 search inherits what depth 7 learned about
@@ -4688,7 +4689,7 @@ mod tests {
             zobrist_table: &table,
             stop_flag: &engine_state.stop_flag,
             pondering: &engine_state.pondering,
-            pv_nodes: &engine_state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history_table,
             counter_move: None,
@@ -4871,7 +4872,7 @@ mod tests {
             zobrist_table: &zobrist_table,
             stop_flag: &state.stop_flag,
             pondering: &state.pondering,
-            pv_nodes: &state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history_table,
             counter_move: None,
@@ -5102,7 +5103,7 @@ mod tests {
             zobrist_table: &table,
             stop_flag: &state.stop_flag,
             pondering: &state.pondering,
-            pv_nodes: &state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history_table,
             counter_move: None,
@@ -5390,7 +5391,7 @@ mod tests {
             zobrist_table: table,
             stop_flag: &state.stop_flag,
             pondering: &state.pondering,
-            pv_nodes: &state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history_table,
             counter_move: None,
@@ -5456,7 +5457,7 @@ mod tests {
             zobrist_table: &table,
             stop_flag: &state.stop_flag,
             pondering: &state.pondering,
-            pv_nodes: &state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history,
             counter_move: None,
@@ -5742,7 +5743,7 @@ mod tests {
             zobrist_table: &table,
             stop_flag: &state.stop_flag,
             pondering: &state.pondering,
-            pv_nodes: &state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history_table,
             counter_move: None,

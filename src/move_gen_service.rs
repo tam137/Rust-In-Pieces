@@ -391,10 +391,7 @@ impl MoveGenService {
             if board.cached_hash == 0 {
                 board.cached_hash = zobrist::gen_hash(board);
             }
-            let pv_nodes_guard = context.pv_nodes.lock().expect(crate::model::RIP_COULDN_LOCK_MUTEX);
-            if let Some(pv_node_result) = pv_nodes_guard.get(&board.cached_hash) {
-                pv_node = Some(*pv_node_result);
-            }
+            pv_node = context.pv_nodes.get(board.cached_hash);
         }
 
         let mut tt_best_move = None;
@@ -1356,7 +1353,6 @@ pub(crate) mod tests {
     use crate::service::Service;
     use crate::zobrist::ZobristTable;
     use std::collections::HashMap;
-    use std::sync::Mutex;
     use super::*;
 
     #[test]
@@ -1390,7 +1386,7 @@ pub(crate) mod tests {
                 let config = Config::for_tests();
         let zobrist_table = ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = SearchContext {
             zobrist_table: &zobrist_table,
@@ -1417,7 +1413,7 @@ pub(crate) mod tests {
                 let config = Config::for_tests();
         let zobrist_table = ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = SearchContext {
             zobrist_table: &zobrist_table,
@@ -1691,7 +1687,7 @@ pub(crate) mod tests {
         let config = Config::for_tests();
         let zobrist_table = ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = Mutex::new(HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = SearchContext {
             zobrist_table: &zobrist_table,
@@ -1833,7 +1829,7 @@ pub(crate) mod tests {
             board.do_move(turn);
         }
         *board = old_board;
-        let pv_nodes = Mutex::new(pv_nodes_map);
+        let pv_nodes = crate::model::PvNodes::from_map(&pv_nodes_map);
 
         let zobrist_table = ZobristTable::with_capacity(1_000);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
@@ -1869,7 +1865,7 @@ pub(crate) mod tests {
         
         let zobrist_table = ZobristTable::with_capacity(1_000);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = SearchContext {
             zobrist_table: &zobrist_table,
@@ -2027,7 +2023,7 @@ pub(crate) mod tests {
 
         let zobrist_table = ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = SearchContext {
             zobrist_table: &zobrist_table,
@@ -2117,7 +2113,7 @@ pub(crate) mod tests {
         
                 let zobrist_table = ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = SearchContext {
             zobrist_table: &zobrist_table,
@@ -2168,7 +2164,7 @@ pub(crate) mod tests {
         let config = Config::for_tests();
         let zobrist_table = crate::zobrist::ZobristTable::with_capacity(1);
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let context = crate::model::SearchContext {
             zobrist_table: &zobrist_table,

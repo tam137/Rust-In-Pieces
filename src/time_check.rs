@@ -44,7 +44,7 @@ pub fn run_time_check(engine_state: &Arc<EngineState>) {
         zobrist_table: &current_zobrist_table,
         stop_flag: &engine_state.stop_flag,
         pondering: &engine_state.pondering,
-        pv_nodes: &engine_state.pv_nodes,
+        pv_nodes: &crate::model::NO_PV_NODES,
         killer_moves: [None; 2],
         history_table: &history_table,
         counter_move: None,

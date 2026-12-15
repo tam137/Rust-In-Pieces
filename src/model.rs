@@ -150,13 +150,121 @@ pub struct EngineState {
     pub search_tables: std::sync::Mutex<SearchTables>,
 }
 
+/// Slots of [`PvNodes`]. A principal variation is the root move and a `pv` buffer of 128 moves at
+/// most (`NodeBuffers::pv`), so even the longest one fills a quarter of them.
+pub const PV_NODES_SLOTS: usize = 512;
+
+/// The principal variation of the last completed iteration as a lookup from position to move: the
+/// copy one search works on, taken once per iteration from [`EngineState::pv_nodes`].
+///
+/// Move generation asks for the position's move at every node. It used to ask the shared
+/// `Mutex<HashMap>` itself - a lock, a SipHash and an unlock per node, and with several search
+/// threads one cache line that every one of them wrote (Lazy SMP, Matt-Magie step 133). The
+/// variation only changes between two iterations, so a private copy answers the same and costs a
+/// load and a compare: the keys sit in an open-addressed array sized to the variation, a few cache
+/// lines for a typical one. It answers exactly as the map it was copied from does.
+pub struct PvNodes {
+    /// Zobrist keys, 0 for an empty slot. Only the first `mask + 1` slots are in use.
+    keys: [u64; PV_NODES_SLOTS],
+    moves: [Option<Turn>; PV_NODES_SLOTS],
+    mask: usize,
+    /// Positions held, the one with the key 0 included.
+    len: usize,
+    /// The move of the position whose key is 0, which the key array reads as an empty slot.
+    zero_key: Option<Turn>,
+}
+
+/// The lookup of every search context that has no principal variation to follow: move generation
+/// outside a search, book probes, tests.
+pub static NO_PV_NODES: PvNodes = PvNodes::new();
+
+impl PvNodes {
+    pub const fn new() -> Self {
+        PvNodes { keys: [0; PV_NODES_SLOTS], moves: [None; PV_NODES_SLOTS], mask: 0, len: 0, zero_key: None }
+    }
+
+    /// The copy of `map`: every position it holds, with the same move.
+    pub fn from_map(map: &std::collections::HashMap<u64, Turn>) -> Self {
+        let mut nodes = Self::new();
+        // At most half full, so a lookup ends after a slot or two.
+        nodes.mask = (map.len() * 2).next_power_of_two().clamp(8, PV_NODES_SLOTS) - 1;
+        for (&key, &turn) in map {
+            nodes.insert(key, turn);
+        }
+        nodes
+    }
+
+    /// The copy of the shared lookup a search starts from.
+    pub fn of(shared: &std::sync::Mutex<std::collections::HashMap<u64, Turn>>) -> Self {
+        Self::from_map(&shared.lock().expect(RIP_COULDN_LOCK_MUTEX))
+    }
+
+    fn insert(&mut self, key: u64, turn: Turn) {
+        if key == 0 {
+            self.len += usize::from(self.zero_key.is_none());
+            self.zero_key = Some(turn);
+            return;
+        }
+        let mut slot = key as usize & self.mask;
+        loop {
+            if self.keys[slot] == key {
+                self.moves[slot] = Some(turn);
+                return;
+            }
+            if self.keys[slot] == 0 {
+                // One slot always stays empty, which is what ends a lookup. No variation comes
+                // near: `from_map` sizes the array to twice the map up to `PV_NODES_SLOTS`.
+                if self.len - usize::from(self.zero_key.is_some()) < self.mask {
+                    self.keys[slot] = key;
+                    self.moves[slot] = Some(turn);
+                    self.len += 1;
+                }
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The principal variation's move in the position with the Zobrist key `key`, if it is on it.
+    #[inline(always)]
+    pub fn get(&self, key: u64) -> Option<Turn> {
+        if self.len == 0 {
+            return None;
+        }
+        if key == 0 {
+            return self.zero_key;
+        }
+        let mut slot = key as usize & self.mask;
+        loop {
+            let held = self.keys[slot];
+            if held == key {
+                return self.moves[slot];
+            }
+            if held == 0 {
+                return None;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+}
+
 pub struct SearchContext<'a> {
     pub zobrist_table: &'a ZobristTable,
 
     pub stop_flag: &'a AtomicBool,
     /// [`EngineState::pondering`]; contexts outside a `go` search use [`NEVER_PONDERING`].
     pub pondering: &'a AtomicBool,
-    pub pv_nodes: &'a std::sync::Mutex<std::collections::HashMap<u64, Turn>>,
+    /// The principal variation to follow; contexts outside a search use [`NO_PV_NODES`].
+    pub pv_nodes: &'a PvNodes,
     pub killer_moves: [Option<Turn>; 2],
     /// `[side][from][to]`, indexed with [`history_side`]. See `SearchTables::history_table`.
     pub history_table: *const [[[i32; 64]; 64]; 2],
@@ -1658,6 +1766,54 @@ impl SearchResult {
 #[cfg(test)]
 mod tests {
 
+    /// Lazy SMP (Matt-Magie step 133): the search's private copy of the principal variation
+    /// answers every lookup as the shared map it was copied from - for a variation of any length,
+    /// one that repeats a position, and the position whose key is 0.
+    #[test]
+    fn test_pv_nodes_answer_like_the_map_they_copy() {
+        use std::collections::HashMap;
+        let turn = |n: usize| super::Turn::_new_to_from((n % 64) as u8, ((n / 64) % 64) as u8);
+        let same = |a: Option<super::Turn>, b: Option<&super::Turn>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.from == b.from && a.to == b.to,
+            _ => false,
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        assert!(super::PvNodes::new().is_empty());
+        assert!(super::NO_PV_NODES.get(0).is_none() && super::NO_PV_NODES.get(42).is_none());
+
+        // 0 and 1: nothing and a single move. 129: the longest variation a search returns.
+        // 255: every slot but one taken, far beyond any variation.
+        for length in [0usize, 1, 2, 7, 8, 9, 30, 64, 129, 255] {
+            let mut map: HashMap<u64, super::Turn> = HashMap::new();
+            let mut keys = Vec::new();
+            for n in 0..length {
+                // Keys that share their low bits, so the probe has to walk; the key 0; and every
+                // seventh position a repetition of an earlier one, whose later move has to win.
+                let key = match n {
+                    3 => 0,
+                    n if n % 7 == 6 => keys[n / 2],
+                    n if n % 2 == 0 => next() << 9,
+                    _ => next(),
+                };
+                keys.push(key);
+                map.insert(key, turn(n));
+            }
+            let nodes = super::PvNodes::from_map(&map);
+            assert_eq!(nodes.len(), map.len(), "length {length}");
+            assert_eq!(nodes.is_empty(), map.is_empty());
+            for key in keys.iter().copied().chain((0..2000).map(|_| next())).chain([0, 1, u64::MAX]) {
+                assert!(same(nodes.get(key), map.get(&key)), "length {length}, key {key:#x}");
+            }
+        }
+    }
+
     /// Matt-Magie step 72: the clock check of the search, with and without pondering.
     #[test]
     fn test_out_of_time_never_fires_while_pondering() {
@@ -1665,7 +1821,7 @@ mod tests {
         let stop_flag = AtomicBool::new(false);
         let pondering = AtomicBool::new(false);
         let zobrist_table = crate::zobrist::ZobristTable::with_capacity(16);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let started_120ms_ago = std::time::Instant::now() - std::time::Duration::from_millis(120);
         let context = |target_time: Option<i32>| super::SearchContext {
@@ -2740,7 +2896,7 @@ mod tests {
         let mut stats = crate::model::Stats::default();
         let config = crate::config::Config::for_tests();
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let pv_nodes = std::sync::Mutex::new(std::collections::HashMap::new());
+        let pv_nodes = crate::model::PvNodes::new();
         let history_table = [[[0i32; 64]; 64]; 2];
         let zobrist_table = crate::zobrist::ZobristTable::with_capacity(1);
         

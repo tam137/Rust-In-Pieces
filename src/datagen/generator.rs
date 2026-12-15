@@ -422,7 +422,7 @@ impl Generator {
             zobrist_table: &table,
             stop_flag: &self.state.stop_flag,
             pondering: &self.state.pondering,
-            pv_nodes: &self.state.pv_nodes,
+            pv_nodes: &crate::model::NO_PV_NODES,
             killer_moves: [None; 2],
             history_table: &history_table,
             counter_move: None,

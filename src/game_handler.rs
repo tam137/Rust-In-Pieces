@@ -178,7 +178,7 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                             zobrist_table: &current_zobrist_table_1,
                             stop_flag: &engine_state.stop_flag,
                             pondering: &engine_state.pondering,
-                            pv_nodes: &engine_state.pv_nodes,
+                            pv_nodes: &crate::model::NO_PV_NODES,
                             killer_moves: [None; 2],
                             history_table: &history_table,
                             counter_move: None,
@@ -333,7 +333,7 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                                 let mut pv_guard = engine_state.pv_nodes.lock().unwrap();
                                 pv_guard.clear();
                                 let mut old_board = game.board.clone();
-                                for turn in top.get_pv_move_row() {
+                                for turn in legal_prefix(service, &game.board, &top.get_pv_move_row(), &active_config, &engine_state) {
                                     let hash = zobrist::gen_hash(&old_board);
                                     pv_guard.insert(hash, turn);
                                     old_board.do_move(&turn);
@@ -389,7 +389,7 @@ pub fn game_loop(engine_state: Arc<EngineState>, config: &Config, rx_game_comman
                                 zobrist_table: &current_zobrist_table_2,
                                 stop_flag: &engine_state.stop_flag,
                                 pondering: &engine_state.pondering,
-                                pv_nodes: &engine_state.pv_nodes,
+                                pv_nodes: &crate::model::NO_PV_NODES,
                                 killer_moves: [None; 2],
                                 history_table: &history_table,
                                 counter_move: None,
@@ -588,7 +588,7 @@ fn find_legal_move(service: &Service, board: &crate::model::Board, notation: &st
         zobrist_table: &zobrist_table,
         stop_flag: &engine_state.stop_flag,
         pondering: &crate::model::NEVER_PONDERING,
-        pv_nodes: &engine_state.pv_nodes,
+        pv_nodes: &crate::model::NO_PV_NODES,
         killer_moves: [None; 2],
         history_table: &history_table,
         counter_move: None,
@@ -602,6 +602,27 @@ fn find_legal_move(service: &Service, board: &crate::model::Board, notation: &st
     let mut legal = crate::model::MoveList::new();
     service.move_gen.generate_valid_moves_list(&mut probe, &mut stats, config, &context, false, &mut legal);
     legal.as_slice().iter().find(|turn| turn.to_algebraic() == notation).copied()
+}
+
+/// The moves of `line` up to the first one that is not legal where it is played, from `board` on.
+///
+/// A principal variation can end in a move nobody generated: where the search stops on a
+/// transposition table entry it takes the entry's move unseen (`SearchService::minimax`), and an
+/// entry found under a colliding key names a move of another position. The variation is replayed
+/// to tell the next iteration which positions lie on it, and replaying such a move would run a
+/// board that never was. With several search threads writing the table this is no longer a
+/// matter of one key in 2^64 alone, so the replay stops there (Lazy SMP, Matt-Magie step 133).
+fn legal_prefix(service: &Service, board: &crate::model::Board, line: &[crate::model::Turn], config: &Config, engine_state: &EngineState) -> Vec<crate::model::Turn> {
+    let mut position = board.clone();
+    let mut legal = Vec::with_capacity(line.len());
+    for turn in line {
+        if find_legal_move(service, &position, &turn.to_algebraic(), config, engine_state).is_none() {
+            break;
+        }
+        position.do_move(turn);
+        legal.push(*turn);
+    }
+    legal
 }
 
 /// The reply the engine expects to `result`'s move, for `bestmove <move> ponder <reply>`, when the
@@ -933,6 +954,33 @@ mod tests {
             }
             assert!(ends_within(&handle, Duration::from_secs(2)), "still waiting after {}", release);
         }
+    }
+
+    /// Lazy SMP (Matt-Magie step 133): the variation is followed only as far as its moves are legal.
+    #[test]
+    fn test_legal_prefix_ends_at_the_first_move_that_cannot_be_played() {
+        let service = crate::service::Service::new();
+        let state = engine_state();
+        let config = Config::new();
+        let start = service.fen.set_init_board();
+        let mut board = start.clone();
+        let mut line = Vec::new();
+        for notation in ["e2e4", "e7e5", "g1f3", "b8c6"] {
+            let turn = super::find_legal_move(&service, &board, notation, &config, &state).unwrap();
+            board.do_move(&turn);
+            line.push(turn);
+        }
+        let notations = |turns: &[crate::model::Turn]| turns.iter().map(|t| t.to_algebraic()).collect::<Vec<_>>();
+        assert_eq!(notations(&super::legal_prefix(&service, &start, &line, &config, &state)),
+            ["e2e4", "e7e5", "g1f3", "b8c6"], "a legal line is kept whole");
+
+        // The third move as a colliding table entry would name it: a rook through its own pawn.
+        let mut broken = line.clone();
+        broken[2] = crate::model::Turn::new(0, 32, 0, 0, false, 0);
+        assert_eq!(notations(&super::legal_prefix(&service, &start, &broken, &config, &state)), ["e2e4", "e7e5"]);
+        broken[0] = crate::model::Turn::new(0, 32, 0, 0, false, 0);
+        assert!(super::legal_prefix(&service, &start, &broken, &config, &state).is_empty());
+        assert!(super::legal_prefix(&service, &start, &[], &config, &state).is_empty());
     }
 
     #[test]
