@@ -15,7 +15,7 @@ built on.
 
 | | |
 | :--- | :--- |
-| Released | **v0.45.0-NNUE** on this branch since 2026-09-11 — the butterfly history is signed and updated by gravity, ported from `master` v0.45.0 where it measured +9.6 Elo [+3, +16]; **that number does not transfer here**, because this branch keeps the protected `lmr_history_bad_threshold = 550` where `master` measured 0, and because it was measured on HCE. Previously **v0.44.0-NNUE** since 2026-09-10 — the butterfly history is indexed by side to move, ported from `master` v0.44.0 where it measured a null; unpriced here. Previously **v0.43.0-NNUE** since 2026-09-09 — the Null Move Pruning static-eval gate, ported from `master` v0.43.0, with both `!is_pv` guards shipped disabled. This branch **is** maintained again; the "HCE on `master` only" rule of 2026-09-02 was lifted on 2026-09-07 |
+| Released | **v0.64.0-NNUE** on this branch since 2026-12-15 — Lazy SMP, `Threads` 1-64 (section 11); the network is still r10mixh512w02 from v0.63.0-NNUE |
 | Authority | **`task.md` on `master` is the roadmap.** This copy exists so the branch is readable on its own and drifts if it is not synced; when the two disagree, `master` is right. Branch-specific work lives in `task/search_task.md` and `task/eval_task.md` |
 | Throughput | **1.86x** over v0.30.3, from three measured changes on bit-identical search trees |
 | Matchplay resolution | **+/-23 Elo at 500 games**, **+/-13 at 3000**, per pairing — measured on host A. On host C with paired openings: **+/-11 at 2000**, **+/-6.5 at 6000**, the last of these confirmed by v0.39.0's run, which returned [+19, +32] around +25.6 |
@@ -152,6 +152,9 @@ the document was trimmed on 2026-09-02; the write-ups are still in git, at revis
 
 | Open | Kind |
 | :--- | :--- |
+| Lazy SMP ends with the main thread's move; a helper that finished a deeper iteration is not consulted (section 11) | idea, expected a few Elo at 4 threads, unmeasured |
+| `tb_hits` counts only the main thread under Lazy SMP (section 11) | output defect, cosmetic |
+| `setoption NnueModelPath` changes only `Config.nnue_model_path` on the game thread (`config.rs` `apply_uci_option`); the network is loaded once by `Service::new()` from `Config::new()` (`service.rs`), so a new path never loads another network, while the UCI thread already answers with `info string` for the new path (`threads.rs`). `master` shares the `Service::new()` path | defect, found 2026-12-15 during the Lazy SMP review (Matt-Magie step 133), unfixed |
 | The Transposition Table stores an unproven bound at Black nodes on an empty window | defect, measured not to drift a warm table, unpriced |
 | The root can hand a node an empty `alpha == beta` window | open question |
 | Lazy Evaluation compares a `cheap_eval` that is missing the pawn structure on first visit | defect, measured not to drift a warm table, unpriced |
@@ -769,3 +772,34 @@ against v0.60.0-NNUE), so it needs no match.
   `scripts/run_datagen.sh`; configuration file, random seeds, own log, manifest and `stats`;
   engine unchanged (tree identical). `master` drops `src/datagen.rs`, the Cargo feature and the
   script.
+
+
+## 11. Lazy SMP: several search threads over one shared table (released in v0.64.0-NNUE, 2026-12-15)
+
+`Threads` (1-64, default 1) starts `Threads - 1` helper threads per `go`. Helpers run their own
+iterative deepening (odd helpers start one ply deeper) without clock, node limit or output; the main
+thread keeps time, depth, node limits, MultiPV and ponder exactly as before, stops the helpers and plays
+its own best move. Plan and full measurement: Matt-Magie step 133.
+
+- **Shared state.** The Transposition Table stores `key = hash ^ data` and accepts a slot only when
+  `key ^ data == hash`, so torn writes from two threads are rejected; the pawn hash uses the same scheme,
+  which makes `Service` `Sync` and lets all threads share it (the network is in memory once). Each thread
+  has its own board copy and `SearchTables`, kept across moves of a game. The PV map is copied per
+  iteration into a fixed open-addressing table, off the hot path. Node counts are shared in blocks of
+  1024; `go nodes N` may overshoot by about 2 x 1024 x threads.
+- **Legality.** The PV is cut at the first move that is not legal in its position before it is replayed
+  or printed; the ponder move was already checked.
+- **Threads = 1 is bit-identical** to v0.63.0-NNUE: 200/200 search trees (`measure_tree_size.py`, depth
+  10), throughput x1.003.
+- **Scaling** (24 positions, 1 s per move, separate physical cores): nodes per second x2.00 at 2 threads,
+  x3.86 at 4, ratio to the same number of single-threaded processes 1.03 / 1.05; time to depth 14 x1.39 /
+  x2.10. Two threads on the two hardware threads of one core give x1.30 nodes per second but no faster
+  depth (x0.97): SMT siblings do not count as cores.
+- **Strength** at 1s + 150ms, same binary on both sides: 2 threads against 1 **+64.8 Elo [+51.9, +77.8]**
+  (1005 games), 4 against 2 **+41.0 [+26.2, +56.0]** (570 games); 0 time losses, 0 illegal moves. Both
+  are SPRT point estimates, biased upwards.
+- **Also fixed:** `go infinite` stopped before the first finished iteration answered no `bestmove`; it
+  now plays the first move of the move ordering. `go infinite` reports nodes and time since `go` over all
+  threads.
+- Data generation, `test`, the start benchmark and `go perft` stay single-threaded.
+

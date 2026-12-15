@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
+## [V0.64.0-NNUE] - 2026-12-15
+
+- **Lazy SMP: UCI option `Threads` (1-64, default 1).** Helper threads run their own iterative deepening
+  over one shared Transposition Table; the main thread keeps time, limits, MultiPV and ponder and plays its
+  own move. The table and the pawn hash store `key = hash ^ data`, so torn writes between threads are
+  rejected. Full write-up: `task.md` section 11.
+- **Threads = 1 is bit-identical to v0.63.0-NNUE** (200 of 200 search trees at depth 10, same speed); data
+  generation, `test`, the start benchmark and `go perft` stay single-threaded.
+- **Strength at 1s + 150ms, same binary on both sides: 2 threads against 1 +64.8 Elo, paired 95% [+51.9,
+  +77.8] (SPRT [0, 10] H1, 1,005 games); 4 against 2 +41.0 Elo, [+26.2, +56.0] (H1, 570 games)**; no time
+  losses, no illegal moves. Nodes per second x2.00 at 2 threads and x3.86 at 4 on separate physical cores;
+  two threads on one core's SMT siblings give no faster depth.
+- Smoke gauntlet at 1s + 100ms (1 thread): 47.0% against v0.63.0-NNUE, 56.5% against v0.62.0-NNUE (100
+  games each).
+- **Fixed:** `go infinite` stopped before the first finished iteration gave no `bestmove`; it now answers
+  with the first move of the move ordering. `go infinite` reports nodes and time since `go` over all threads.
+- Net unchanged: `r10mixh512w02` from v0.63.0-NNUE.
+
+
+
 ## [V0.63.0-NNUE] - 2026-12-11
 
 - **Net `r10mixh512w02`**: same architecture as `r9mixh512w02` (2×512, WDL 0.2, 8 output buckets, 240
