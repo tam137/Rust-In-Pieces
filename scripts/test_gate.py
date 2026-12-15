@@ -134,6 +134,26 @@ class TrnFile(unittest.TestCase):
                                                          "round_robin", 2, 64, "c", "SyzygyPath=/tb"))).read()
             self.assertIn("engine_options = Hash=64, Threads=1, OwnBook=false, SyzygyPath=/tb\n", extra)
 
+    def test_options_of_a_single_engine_are_written_as_overrides(self):
+        """--cand-options and --base-options: one override line per engine that has options of its
+        own, after the common line, and none for an engine without."""
+        with tempfile.TemporaryDirectory() as mm:
+            plain = open(os.path.join(mm, gate.write_trn(mm, "t", "sprt", ["a", "b"], "1000+150", 10,
+                                                          "round_robin", 6, 64, "x"))).read()
+            self.assertNotIn("engine_options_override", plain)
+            both = open(os.path.join(mm, gate.write_trn(mm, "u", "sprt", ["a", "b"], "1000+150", 10,
+                                                         "round_robin", 3, 64, "x", "",
+                                                         {"a": "Threads=4", "b": "Threads=2", "c": ""}))).read()
+            self.assertIn("engine_options = Hash=64, Threads=1, OwnBook=false\n"
+                          "engine_options_override = a: Threads=4\n"
+                          "engine_options_override = b: Threads=2\n", both)
+            self.assertNotIn("override = c", both)
+
+    def test_engine_overrides_come_from_the_rules(self):
+        rules = {"cand": "new", "base": "old", "cand_options": "Threads=2", "base_options": ""}
+        self.assertEqual(gate.engine_overrides(rules), {"new": "Threads=2"})
+        self.assertEqual(gate.engine_overrides({"cand": "new", "base": "old"}), {})
+
 
 class EndToEnd(unittest.TestCase):
     def setUp(self):

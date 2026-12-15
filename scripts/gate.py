@@ -210,7 +210,17 @@ def fmt(v, digits=1):
 # Tournaments
 # ------------------------------------------------------------------------------------------------
 
-def write_trn(mm, name, stage, engines, tc, rounds, mode, workers, hash_mb, comment, options=""):
+def engine_overrides(rules):
+    """The options of single engines, by engine: what --cand-options and --base-options set."""
+    pairs = ((rules["cand"], rules.get("cand_options", "")), (rules["base"], rules.get("base_options", "")))
+    return {engine: options for engine, options in pairs if options}
+
+
+def write_trn(mm, name, stage, engines, tc, rounds, mode, workers, hash_mb, comment, options="",
+              overrides=None):
+    """Writes the tournament file of a stage. `options` are added to the fixed ones for every
+    engine; `overrides` maps an engine to options of its own, which the match manager sends after
+    the common ones, so that they replace them (`Threads=2` for one side of a thread-count match)."""
     base_ms, inc_ms = (int(x) for x in tc.split("+"))
     p = path(mm, name, f"_{stage}.trn")
     with open(p, "w") as f:
@@ -218,8 +228,11 @@ def write_trn(mm, name, stage, engines, tc, rounds, mode, workers, hash_mb, comm
         f.write(f"engines = {', '.join(engines)}\ntime_control = {base_ms}\nincrement = {inc_ms}\n"
                 f"openings = openings_wide.txt\nrounds = {rounds}\npgn = {name}_{stage}.pgn\n"
                 f"mode = {mode}\nengine_options = Hash={hash_mb}, Threads=1, OwnBook=false"
-                f"{', ' + options if options else ''}\n"
-                f"concurrency = {workers}\n")
+                f"{', ' + options if options else ''}\n")
+        for engine, own in (overrides or {}).items():
+            if own and engine in engines:
+                f.write(f"engine_options_override = {engine}: {own}\n")
+        f.write(f"concurrency = {workers}\n")
     return os.path.basename(p)
 
 
@@ -305,7 +318,7 @@ def stage_gauntlet(mm, name, r):
     opponents = [r["base"]] + r.get("opponents", [])
     trn = write_trn(mm, name, "gauntlet", [r["cand"]] + opponents, r["tc_gauntlet"], 50, "gauntlet",
                     r["workers"], r["hash"], ">= 45% against every opponent, 100 games each",
-                    r.get("options", ""))
+                    r.get("options", ""), engine_overrides(r))
     run_tournament(mm, name, "gauntlet", trn)
     pgn = path(mm, name, "_gauntlet.pgn")
     cand = r["cand_id"]
@@ -324,7 +337,7 @@ def stage_gauntlet(mm, name, r):
 def stage_sprt(mm, name, r0):
     trn = write_trn(mm, name, "sprt", [r0["cand"], r0["base"]], r0["tc_sprt"], MAX_GAMES // 2,
                     "round_robin", r0["workers"], r0["hash"], "SPRT, rules in the .gate.json",
-                    r0.get("options", ""))
+                    r0.get("options", ""), engine_overrides(r0))
     pgn = path(mm, name, "_sprt.pgn")
     result = {}
 
@@ -351,7 +364,7 @@ def stage_sprt(mm, name, r0):
 def stage_ltc(mm, name, r):
     trn = write_trn(mm, name, "ltc", [r["cand"], r["base"]], r["tc_ltc"], max(1, r["ltc_games"] // 2),
                     "round_robin", r["workers"], r["hash"], "control at a longer time control",
-                    r.get("options", ""))
+                    r.get("options", ""), engine_overrides(r))
     run_tournament(mm, name, "ltc", trn)
     ev = evaluate([path(mm, name, "_ltc.pgn")], r["cand_id"], r["base_id"], 0, 5, None)
     blocked = ev["hi"] is not None and ev["hi"] < 0
@@ -430,7 +443,8 @@ def cmd_start(mm, a):
              "cand_id": ids[a.cand], "base_id": ids[a.base], "stages": stages,
              "elo0": a.elo0, "elo1": a.elo1, "guard": a.guard, "min": a.min, "max": a.max,
              "tc_sprt": a.tc, "tc_gauntlet": a.tc_gauntlet, "tc_ltc": a.ltc, "ltc_games": a.ltc_games,
-             "workers": a.workers, "hash": a.hash, "options": a.options, "created": stamp()}
+             "workers": a.workers, "hash": a.hash, "options": a.options,
+             "cand_options": a.cand_options, "base_options": a.base_options, "created": stamp()}
     write_json(path(mm, a.name, ".gate.json"), rules)
     save_state(mm, a.name, {"phase": "pending", "done": {}})
     note(mm, a.name, f"start: {ids[a.cand]} against {ids[a.base]}, stages "
@@ -581,6 +595,12 @@ def main(argv=None):
     s.add_argument("--options", default="",
                    help="extra UCI options for every engine, 'Name=value, Name=value'; an engine that "
                         "does not know one ignores it (e.g. SyzygyPath against a build without tables)")
+    s.add_argument("--cand-options", default="",
+                   help="UCI options of the candidate alone, sent after the common ones and so "
+                        "replacing them, e.g. 'Threads=2' (the tournament file's "
+                        "engine_options_override); with more than one thread lower --workers so "
+                        "that workers times threads stays within the CPUs for games")
+    s.add_argument("--base-options", default="", help="the same for the base")
     for st in STAGES:
         s.add_argument(f"--no-{st}", action="store_true")
     s.add_argument("--foreground", action="store_true", help="run here instead of in tmux")
