@@ -9,7 +9,9 @@ traced back to the exact data it was trained on:
   directory of `part_<i>.txt` written by `suprah datagen`, plus the `part_<i>.log` counters)
   `data` builds the manifest from settings, seeds, game/position counters, line count and sha256
   per file, or - for a batch derived from other batches - from its sources and derivation rule;
-- a **training set** (a shuffled bullet `.data` file): its source batches, record count, sha256;
+- a **training set** (a shuffled bullet `.data` file): its sources, record count, sha256; a source is
+  a sealed batch or an earlier training set (kept as one file once its raw batches are deleted),
+  whose manifest then continues the chain back to the batches;
 - a **network** (a trainer checkpoint directory): training settings parsed from the trainer log,
   the training set's sha256, the sha256 of `quantised.bin`, and results added later.
 
@@ -20,7 +22,8 @@ Usage:
     scripts/nnue_manifest.py data <batch dir> [--derived-from NAME ...] [--rule TEXT] [--note TEXT]
                                   [--binary FILE | --binary-sha256 HASH] [--engine-commit HASH] [--arch NAME]
                                   [--aborted]   (rip-datagen batch: seal it; only --note and --aborted apply)
-    scripts/nnue_manifest.py set <file.data> --source <batch dir> ... [--tool TEXT] [--note TEXT]
+    scripts/nnue_manifest.py set <file.data> --source <batch dir | set.data> ... [--tool TEXT] [--note TEXT]
+    scripts/nnue_manifest.py check-set <set.data> [--sha256]   (size, and on request hash, against its manifest)
     scripts/nnue_manifest.py net <checkpoint dir> --log <trainer log> --set <file.data>
                                  [--trainer-commit HASH] [--engine NAME] [--note TEXT] [--summary TEXT]
     scripts/nnue_manifest.py result <checkpoint dir> <kind> <value> [--date YYYY-MM-DD]
@@ -310,6 +313,38 @@ def set_manifest(data_path, sources, tool=None, note=None):
     return manifest
 
 
+def is_set_source(src):
+    """True for a training set given as a source (`<name>.data`), false for a batch directory."""
+    return src.endswith(".data") and not os.path.isdir(src)
+
+
+def read_set_manifest(data_path):
+    """The manifest of a training set, checked against the file size (cheap, no hash)."""
+    path = data_path + ".json"
+    if not os.path.isfile(path):
+        raise ValueError(f"{data_path}: no {os.path.basename(path)}")
+    m = read_json(path)
+    if m.get("kind") != "set":
+        raise ValueError(f"{path}: kind {m.get('kind')!r} is no training set")
+    size = os.path.getsize(data_path)
+    if size != m["positions"] * RECORD_BYTES:
+        raise ValueError(f"{data_path}: {size} bytes, manifest says {m['positions']} records")
+    return m
+
+
+def source_entry(src):
+    """The record of one source in a set manifest: a sealed batch directory or an earlier set."""
+    if not is_set_source(src):
+        sm = read_json(os.path.join(src, "MANIFEST.json"))
+        return {"name": sm["name"], "positions": sm["positions"], "games": sm.get("games"),
+                "manifest_sha256": sha256_file(os.path.join(src, "MANIFEST.json"))}
+    sm = read_set_manifest(src)
+    games = [s.get("games") for s in sm.get("sources", [])]
+    return {"name": sm["name"], "kind": "set", "positions": sm["positions"],
+            "games": sum(games) if games and None not in games else None,
+            "sha256": sm["sha256"], "manifest_sha256": sha256_file(src + ".json")}
+
+
 def net_manifest(checkpoint_dir, log_path, set_sha256=None, set_name=None, trainer_commit=None, engine=None,
                  note=None, summary=None):
     """Describe a trainer checkpoint (one network)."""
@@ -556,9 +591,14 @@ def main(argv=None):
 
     s = sub.add_parser("set")
     s.add_argument("data")
-    s.add_argument("--source", action="append", required=True, help="batch directory with a MANIFEST.json")
+    s.add_argument("--source", action="append", required=True,
+                   help="batch directory with a MANIFEST.json, or an earlier set <name>.data with its .data.json")
     s.add_argument("--tool")
     s.add_argument("--note")
+
+    k = sub.add_parser("check-set", help="check a training set against its manifest")
+    k.add_argument("data")
+    k.add_argument("--sha256", action="store_true", help="also hash the whole file (slow for large sets)")
 
     n = sub.add_parser("net")
     n.add_argument("checkpoint")
@@ -612,14 +652,27 @@ def main(argv=None):
     elif a.cmd == "set":
         sources = []
         for src in a.source:
-            sm = read_json(os.path.join(src, "MANIFEST.json"))
-            if sm.get("generator") == "rip-datagen" and "sealed" not in sm:
-                p.error(f"{src}: rip-datagen batch not sealed yet; run `data {src}` first")
-            sources.append({"name": sm["name"], "positions": sm["positions"], "games": sm.get("games"),
-                            "manifest_sha256": sha256_file(os.path.join(src, "MANIFEST.json"))})
+            if not is_set_source(src):
+                sm = read_json(os.path.join(src, "MANIFEST.json"))
+                if sm.get("generator") == "rip-datagen" and "sealed" not in sm:
+                    p.error(f"{src}: rip-datagen batch not sealed yet; run `data {src}` first")
+            try:
+                sources.append(source_entry(src))
+            except ValueError as e:
+                p.error(str(e))
         m = set_manifest(a.data, sources, a.tool, a.note)
         write_json(a.data + ".json", m)
-        print(f"{m['name']}: {m['positions']} positions from {len(sources)} batches")
+        print(f"{m['name']}: {m['positions']} positions from {len(sources)} sources")
+    elif a.cmd == "check-set":
+        try:
+            sm = read_set_manifest(a.data)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        if a.sha256 and sha256_file(a.data) != sm["sha256"]:
+            print(f"error: {a.data}: sha256 differs from its manifest", file=sys.stderr)
+            return 1
+        print(f"{sm['name']}: {sm['positions']} records, size ok{', sha256 ok' if a.sha256 else ''}")
     elif a.cmd == "net":
         sm = read_json(a.set + ".json")
         m = net_manifest(a.checkpoint, a.log, sm["sha256"], sm["name"], a.trainer_commit, a.engine, a.note,

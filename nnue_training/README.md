@@ -245,7 +245,7 @@ arguments, and paths come in as arguments or environment variables.
 
 | Script | Purpose |
 | :--- | :--- |
-| `build_set.sh <set> <data dir> <source>... [--note TEXT]` | `bullet-utils convert` per part file, `interleave`, `shuffle` into `<set>.data`, then the set manifest (section 10). Needs `BULLET_UTILS`. |
+| `build_set.sh <set> <data dir> <source>... [--note TEXT]` | `bullet-utils convert` per part file, `interleave`, `shuffle` into `<set>.data`, then the set manifest (section 10). A source is a sealed batch directory or an earlier set `<name>.data` with its `.data.json`; a set goes to `interleave` unconverted and uncopied, so a set whose raw batches are deleted can be carried into the next mix (in proportion to its size). Set sources are checked for size against their manifest, with `VERIFY_SETS=1` also for sha256; a batch without `part_*.txt` stops the build. Peak disk use about twice the new set. Needs `BULLET_UTILS`. Tested by `test_build_set.sh` with a fake bullet-utils. |
 | `train_resilient.sh <name> <wdl> <superbatches> <data> [save]` | Runs the trainer and resumes from the newest checkpoint after a crash (up to `MAX_TRIES`, default 10); keeps only the final checkpoint afterwards. Starts the two helpers below. `TRAINER`, `OUT_DIR`, `HIDDEN` (default 512, passed as `--hidden`), `NET_BYTES` (default from `expected-size`), `GPU_WATCH=0`, `CACHE_TRIM=0`. Tested by `test_train_resilient.sh` with a fake trainer. |
 | `gpu_watch.sh <name> <pid> [interval] [out dir]` | Read-only log of the trainer's GPU queue evictions (KFD `evicted_ms`), GTT/VRAM use, memory and page-migration counters; a report per GPU reset. |
 | `cache_trim.py <file> <pid> <log> [interval]` | Drops the training file's page cache every 20 s (`posix_fadvise(DONTNEED)`). |
@@ -378,7 +378,8 @@ back to the data, settings and tools that made it (`scripts/nnue_manifest.py`, t
 
 ```bash
 scripts/nnue_manifest.py data <mm>/nnue_data/<batch> [--aborted]      # rip-datagen batch: seal it
-scripts/nnue_manifest.py set <mm>/nnue_data/<set>.data --source <mm>/nnue_data/<batch> ... --tool "<how it was built>"
+scripts/nnue_manifest.py set <mm>/nnue_data/<set>.data --source <mm>/nnue_data/<batch | set.data> ... --tool "<how it was built>"
+scripts/nnue_manifest.py check-set <mm>/nnue_data/<set>.data [--sha256]   # size (and hash) against the manifest
 scripts/nnue_manifest.py net <checkpoint dir> --log <trainer log> --set <mm>/nnue_data/<set>.data --trainer-commit <hash>
 scripts/nnue_manifest.py result <checkpoint dir> gauntlet "<result>"
 scripts/nnue_manifest.py describe <checkpoint dir> "<what is special about this net>"
@@ -395,8 +396,10 @@ scripts/nnue_manifest.py nets <mm> [--ref <engine>] [--all]
   `rip-datagen` batch. For batches of the old `suprah datagen` (`part_<i>.log` per process), `data`
   still builds the manifest from the logs (`--engine-commit`, `--arch`, `--binary`); a batch derived
   from others names its sources and rule.
-- **Training set** (`<set>.data.json`): source batches (with the hash of their manifests), record
-  count, sha256 of the `.data` file and how it was built.
+- **Training set** (`<set>.data.json`): sources (with the hash of their manifests), record count,
+  sha256 of the `.data` file and how it was built. A source is a batch or an earlier set
+  (`"kind": "set"`, with its sha256 and summed games); the earlier set's own manifest continues the
+  chain back to the batches, so keep it when the raw batches are deleted.
 - **Network** (`<checkpoint>/MANIFEST.json`): training settings parsed from the trainer log, the
   training set's sha256, the hash of `quantised.bin`, and results appended as they come.
 - `register` renders all manifests into one table (`<mm>/nnue_register.md`).

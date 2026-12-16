@@ -217,6 +217,76 @@ class SetManifest(unittest.TestCase):
                 nm.set_manifest(data, sources=[])
 
 
+class SetAsSource(unittest.TestCase):
+    """A finished training set can be a source of a new set (its raw batches may be gone)."""
+
+    def make_set(self, root, name="old.data", records=3, sources=None):
+        data = os.path.join(root, name)
+        with open(data, "wb") as f:
+            f.write(b"\1" * (32 * records))
+        sources = sources if sources is not None else [{"name": "b1", "positions": 2, "games": 1},
+                                                       {"name": "b2", "positions": 1, "games": 1}]
+        nm.write_json(data + ".json", nm.set_manifest(data, sources=sources))
+        return data
+
+    def test_a_set_source_records_name_kind_positions_games_and_both_hashes(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self.make_set(root)
+            entry = nm.source_entry(old)
+            self.assertEqual(entry["name"], "old.data")
+            self.assertEqual(entry["kind"], "set")
+            self.assertEqual(entry["positions"], 3)
+            self.assertEqual(entry["games"], 2)
+            self.assertEqual(entry["sha256"], hashlib.sha256(b"\1" * 96).hexdigest())
+            self.assertEqual(entry["manifest_sha256"], nm.sha256_file(old + ".json"))
+
+    def test_games_are_unknown_when_a_source_of_the_set_has_none(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self.make_set(root, sources=[{"name": "b1", "positions": 3, "games": None}])
+            self.assertIsNone(nm.source_entry(old)["games"])
+
+    def test_a_set_without_manifest_is_an_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = os.path.join(root, "bare.data")
+            with open(data, "wb") as f:
+                f.write(b"\0" * 32)
+            with self.assertRaises(ValueError):
+                nm.source_entry(data)
+
+    def test_a_set_whose_size_disagrees_with_its_manifest_is_an_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self.make_set(root)
+            with open(old, "ab") as f:
+                f.write(b"\0" * 32)
+            with self.assertRaises(ValueError):
+                nm.source_entry(old)
+
+    def test_check_set_verifies_size_and_on_request_the_hash(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self.make_set(root)
+            self.assertEqual(nm.main(["check-set", old]), 0)
+            self.assertEqual(nm.main(["check-set", old, "--sha256"]), 0)
+            with open(old, "r+b") as f:
+                f.write(b"\0")
+            self.assertEqual(nm.main(["check-set", old]), 0)
+            self.assertEqual(nm.main(["check-set", old, "--sha256"]), 1)
+
+    def test_a_new_set_mixes_batches_and_sets_and_keeps_the_chain(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = self.make_set(root)
+            batch = RipDatagenManifest().make_batch(root)
+            nm.main(["data", batch])
+            new = os.path.join(root, "new.data")
+            with open(new, "wb") as f:
+                f.write(b"\0" * (32 * 6))
+            self.assertEqual(nm.main(["set", new, "--source", old, "--source", batch]), 0)
+            m = nm.read_json(new + ".json")
+            self.assertEqual([s["name"] for s in m["sources"]], ["old.data", "20261124-151409_42"])
+            self.assertEqual(m["sources"][0]["kind"], "set")
+            self.assertNotIn("kind", m["sources"][1])
+            self.assertIn("old.data", nm.render_register([m]))
+
+
 class NetManifest(unittest.TestCase):
     LOG = (
         "=== Suprah NNUE trainer ===\n"
