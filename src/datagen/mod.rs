@@ -23,7 +23,7 @@ pub mod stats;
 /// different data (the games, the recording rules, the format or a new embedded net - a new net
 /// raises the minor version), so every batch names the generator that made it; the engine
 /// version alone does not say that.
-pub const DATAGEN_VERSION: &str = "1.3.0";
+pub const DATAGEN_VERSION: &str = "1.4.0";
 
 /// Commit the binary was built from (`build.rs`), or `unknown` outside a git checkout.
 pub fn engine_commit() -> &'static str {
