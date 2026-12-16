@@ -223,6 +223,9 @@ pub struct Config {
     /// the first stack layer's `2 x hidden` inputs, added to the loss. Zero (the default) builds no
     /// penalty, so the graph is exactly the one without the option. Needs `layer-stack`.
     pub stack_sparsity: f32,
+    /// Step 139: learning rate at the start of the cosine schedule; the schedule ends at this value
+    /// times `FINAL_LR_FACTOR`. Lower than `INITIAL_LR` for fine-tuning a trained network.
+    pub initial_lr: f32,
 }
 
 impl Default for Config {
@@ -242,6 +245,7 @@ impl Default for Config {
             threads: 4,
             save_rate: 10,
             stack_sparsity: 0.0,
+            initial_lr: INITIAL_LR,
         }
     }
 }
@@ -254,7 +258,7 @@ impl Config {
 
     /// Learning rate at the end of the cosine schedule.
     pub fn final_lr(&self) -> f32 {
-        INITIAL_LR * FINAL_LR_FACTOR
+        self.initial_lr * FINAL_LR_FACTOR
     }
 }
 
@@ -392,6 +396,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             "-t" | "--threads" => cfg.threads = number(option, value)?,
             "--save-rate" => cfg.save_rate = number(option, value)?,
             "--stack-sparsity" => cfg.stack_sparsity = number(option, value)?,
+            "--lr" => cfg.initial_lr = number(option, value)?,
             "--eval-fens" => eval_fens = Some(value.clone()),
             _ => return Err(format!("unknown option {option}")),
         }
@@ -485,6 +490,9 @@ fn validate(cfg: &Config) -> Result<(), String> {
     if !(cfg.stack_sparsity.is_finite() && cfg.stack_sparsity >= 0.0) {
         return Err("--stack-sparsity must be a finite number >= 0".to_string());
     }
+    if !(cfg.initial_lr.is_finite() && cfg.initial_lr > 0.0) {
+        return Err("--lr must be a finite number > 0".to_string());
+    }
     if cfg.stack_sparsity > 0.0 && !LAYER_STACK {
         return Err("--stack-sparsity acts on the layer stack and needs the feature layer-stack".to_string());
     }
@@ -516,6 +524,8 @@ Options:
       --scale <X>                   Evaluation scale in centipawns [default: 400]
   -t, --threads <N>                 Data loader threads [default: 4]
       --save-rate <N>               Checkpoint every N superbatches [default: 10]
+      --lr <X>                      Learning rate at the start of the cosine schedule, which ends
+                                    at X times 0.3^5 (lower for fine-tuning) [default: 0.001]
       --stack-sparsity <X>          Add X times the mean SCReLU activation of the stack inputs to
                                     the loss (layer-stack only); 0 = no penalty [default: 0]
       --eval-fens <FILE>            Evaluate the FENs of FILE with the checkpoint given by
@@ -914,6 +924,23 @@ mod tests {
             &["expected-size", "wide"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_learning_rate_option_sets_both_ends_of_the_schedule() {
+        assert_eq!(Config::default().initial_lr, INITIAL_LR);
+        let Ok(Command::Train(cfg)) = parse_args(&args(&["--data", "a.data", "-s", "60", "--lr", "2.5e-4"])) else {
+            panic!("--lr 2.5e-4 rejected");
+        };
+        assert_eq!(cfg.initial_lr, 2.5e-4);
+        assert!((cfg.final_lr() - 2.5e-4 * 0.3f32.powi(5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_learning_rate_that_is_not_a_positive_finite_number_is_rejected() {
+        for value in ["0", "-0.001", "NaN", "inf", "fast"] {
+            assert!(parse_args(&args(&["--data", "a.data", "-s", "8", "--lr", value])).is_err(), "{value}");
         }
     }
 

@@ -27,7 +27,7 @@ use bullet::{
     value::{ValueTrainer, ValueTrainerBuilder, loader::DirectSequentialDataLoader},
 };
 use suprah_nnue_trainer::{
-    BATCH_SIZE, BUCKET_LAYOUT, Command, Config, EvalRequest, INITIAL_LR, INPUT_BUCKETS, INPUT_SIZE,
+    BATCH_SIZE, BUCKET_LAYOUT, Command, Config, EvalRequest, INPUT_BUCKETS, INPUT_SIZE,
     LAYER_STACK, OUTPUT_BUCKETS, PadRequest, QA, QB, STACK_L1, STACK_L1_WEIGHT_CLIP, STACK_L2, USAGE, expected_quantised_bytes, format_reference_line,
     pad_network, parse_args, record_bucket, reference_fens,
 };
@@ -288,7 +288,7 @@ fn train(cfg: &Config) {
         },
         wdl_scheduler: wdl::ConstantWDL { value: cfg.wdl },
         lr_scheduler: lr::CosineDecayLR {
-            initial_lr: INITIAL_LR,
+            initial_lr: cfg.initial_lr,
             final_lr: cfg.final_lr(),
             final_superbatch: cfg.superbatches,
         },
@@ -345,7 +345,8 @@ fn print_config(cfg: &Config) {
         println!("Stack sparsity  : {} x mean SCReLU activation of the stack inputs", cfg.stack_sparsity);
     }
     println!(
-        "Learning rate   : cosine {INITIAL_LR} -> {:e}",
+        "Learning rate   : cosine {} -> {:e}",
+        cfg.initial_lr,
         cfg.final_lr()
     );
     println!(

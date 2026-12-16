@@ -243,6 +243,10 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 target/release/suprah-nnue-trainer \
 
 Checkpoints land in `<output-dir>/<name>-<superbatch>/` (`quantised.bin` for the engine,
 `raw.bin`, `optimiser_state/`); `--resume <checkpoint> --start <next superbatch>` continues a run.
+**Fine-tuning** a trained network on new data starts from its weights with a fresh optimiser and
+a lower learning rate: `--load-weights <checkpoint>/optimiser_state/weights.bin --lr 2.5e-4` (the
+cosine schedule then runs from 2.5e-4 to 2.5e-4 * 0.3^5; `raw.bin` is not the format
+`--load-weights` reads). Without `--lr` the schedule is unchanged.
 After the last superbatch the trainer checks that `quantised.bin` has the size the engine expects
 for the chosen hidden size and exits with an error otherwise. `--help` lists all options. The
 defaults are N1: 256 hidden neurons, scale 400, WDL 0.5, cosine learning rate from 0.001 to
