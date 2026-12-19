@@ -144,10 +144,12 @@ and a second build uses the profile it wrote. The flags are those of `scripts/bu
 `SUPRAH_TARGET_CPU=native` on top is for a binary that only has to run on the host that built it.
 It needs `llvm-profdata` of the Rust toolchain in use (`rustup component add llvm-tools`).
 
-On v0.64.0-NNUE (x86-64 host with 16 threads, 2026-12-19, 200 positions at 500,000 nodes each, a
-data generator running alongside) the PGO build searched the same tree as the plain build - 200
-of 200 positions identical at depth 10 - in **9.5% less time per node**, and in 10.9% less with
-`native`.
+On v0.64.0-NNUE (x86-64 host with 16 threads, 2026-12-19, 200 positions at 500,000 nodes each)
+the PGO build searched the same tree as the plain build - 200 of 200 positions identical at
+depth 10 - in **6.7% less time per node on the idle host** and in 9.5% less with a data generator
+running on twelve threads alongside. `native` on top of PGO gained nothing on the idle host (5.8%)
+and little under that load (10.9%); `native` without PGO read 1.2% on the idle host. The control
+of the plain build against itself read 0.0% idle and 0.7% under load.
 
 - **A PGO build is a deployment build**, for a bot or the data generator. The rule above holds:
   a PGO candidate against a plain baseline measures the build. Variants of a measurement stay
