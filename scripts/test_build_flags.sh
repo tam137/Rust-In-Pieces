@@ -28,6 +28,9 @@ expect "empty override on x86_64" "" "$(SUPRAH_TARGET_CPU= suprah_target_cpu x86
 # The rustc flags: appended to whatever RUSTFLAGS already holds, nothing when no level is set.
 expect "rustflags for v3" "-C target-cpu=x86-64-v3" "$(RUSTFLAGS= suprah_rustflags x86-64-v3)"
 expect "rustflags appended" "-C debuginfo=1 -C target-cpu=x86-64-v3" "$(RUSTFLAGS='-C debuginfo=1' suprah_rustflags x86-64-v3)"
+# Applied twice - build_and_release.sh, then scripts/build_pgo.sh it calls - the level is there once.
+expect "rustflags already set" "-C target-cpu=x86-64-v3" "$(RUSTFLAGS='-C target-cpu=x86-64-v3' suprah_rustflags x86-64-v3)"
+expect "rustflags already set after others" "-C debuginfo=1 -C target-cpu=x86-64-v3" "$(RUSTFLAGS='-C debuginfo=1 -C target-cpu=x86-64-v3' suprah_rustflags x86-64-v3)"
 expect "rustflags without a level" "" "$(RUSTFLAGS= suprah_rustflags '')"
 
 # The Matt-Magie engine name of a release tag, as build_and_release.sh deploys it.

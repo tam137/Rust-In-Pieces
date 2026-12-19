@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/build_pgo.sh with stubs for cargo, rustc, llvm-profdata and the training run.
+# Tests for scripts/build_pgo.sh with stubs for cargo, rustc, llvm-profdata and the training runs.
 # Run with `bash scripts/test_build_pgo.sh`; exit status 0 when every case passes. Nothing is
 # compiled: the stubs record how they were called and leave the files the real tools would.
 
@@ -39,9 +39,10 @@ new_case() {
 echo "cargo [$RUSTFLAGS] $*" >> "$CALLS"
 while [ $# -gt 0 ]; do
     [ "$1" = "--target-dir" ] && target="$2"
+    [ "$1" = "--bin" ] && bin="$2"
     shift
 done
-mkdir -p "$target/release" && echo "binary of $target" > "$target/release/suprah"
+mkdir -p "$target/release" && echo "binary of $target" > "$target/release/$bin"
 EOF
     cat > "$CASE/bin/rustc" <<'EOF'
 #!/usr/bin/env bash
@@ -133,6 +134,45 @@ output="$(run --bogus)"
 expect "usage: exit status" 2 $?
 expect "usage: nothing ran" 0 "$(wc -l < "$CALLS")"
 expect_contains "usage: usage line" "Usage:" "$output"
+
+# 8. The data generator: both builds of rip-datagen, its training run with the given configuration.
+new_case datagen
+echo 'nodes = 1000' > "$CASE/ls1.toml"
+output="$(run --bin rip-datagen --datagen-config "$CASE/ls1.toml" --features layer-stack --out "$CASE/deploy/rip-datagen")"
+expect "datagen: exit status" 0 $?
+expect "datagen: instrumented build" \
+    "cargo [-C target-cpu=stubcpu -Cprofile-generate=$PGO/profiles] build --release --bin rip-datagen --target-dir $PGO/instrumented --features layer-stack" "$(call 1)"
+expect "datagen: training run" \
+    "python3 scripts/pgo_train.py $PGO/instrumented/release/rip-datagen --datagen-config $CASE/ls1.toml --work-dir $PGO/datagen" "$(call 2)"
+expect "datagen: optimised build" \
+    "cargo [-C target-cpu=stubcpu -Cprofile-use=$PGO/merged.profdata] build --release --bin rip-datagen --target-dir $PGO/optimised --features layer-stack" "$(call 4)"
+expect "datagen: deployed" "binary of $PGO/optimised" "$(cat "$CASE/deploy/rip-datagen" 2>/dev/null)"
+
+# 9. A relative configuration path is taken from where the script was called.
+new_case datagen-relative
+echo 'nodes = 1000' > "$CASE/ls1.toml"
+(cd "$CASE" && run --bin rip-datagen --datagen-config ls1.toml) > /dev/null
+expect "datagen-relative: training run" \
+    "python3 scripts/pgo_train.py $PGO/instrumented/release/rip-datagen --datagen-config $CASE/ls1.toml --work-dir $PGO/datagen" "$(call 2)"
+
+# 10. The training directory of an earlier run is removed before the new run writes into it.
+new_case datagen-stale
+echo 'nodes = 1000' > "$CASE/ls1.toml"
+mkdir -p "$PGO/datagen/data" && echo old > "$PGO/datagen/data/rip-datagen.lock"
+run --bin rip-datagen --datagen-config "$CASE/ls1.toml" > /dev/null
+expect "datagen-stale: old run removed" no "$([ -e "$PGO/datagen/data/rip-datagen.lock" ] && echo yes || echo no)"
+
+# 11. rip-datagen without a configuration, a missing configuration, or an unknown binary is a usage error.
+new_case datagen-usage
+output="$(run --bin rip-datagen)"
+expect "datagen-usage: no configuration" 2 $?
+output="$(run --bin rip-datagen --datagen-config "$CASE/missing.toml")"
+expect "datagen-usage: missing configuration" 2 $?
+output="$(run --bin other)"
+expect "datagen-usage: unknown binary" 2 $?
+output="$(run --datagen-config "$CASE/missing.toml")"
+expect "datagen-usage: configuration for suprah" 2 $?
+expect "datagen-usage: nothing ran" 0 "$(wc -l < "$CALLS")"
 
 if [ "$failures" -eq 0 ]; then
     echo "All build_pgo tests passed."

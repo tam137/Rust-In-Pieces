@@ -23,11 +23,14 @@ suprah_target_cpu() {
     fi
 }
 
-# Prints RUSTFLAGS with -C target-cpu=<level> appended; RUSTFLAGS unchanged for an empty level.
+# Prints RUSTFLAGS with -C target-cpu=<level> appended; RUSTFLAGS unchanged for an empty level or
+# when they already end with that flag (a script that applies the flags calling another that does).
 suprah_rustflags() {
     local level="$1"
     if [ -z "$level" ]; then
         echo "${RUSTFLAGS:-}"
+    elif [[ " ${RUSTFLAGS:-}" == *" -C target-cpu=$level" ]]; then
+        echo "$RUSTFLAGS"
     elif [ -z "${RUSTFLAGS:-}" ]; then
         echo "-C target-cpu=$level"
     else

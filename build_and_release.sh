@@ -37,6 +37,8 @@ source scripts/build_flags.sh
 if ! suprah_apply_build_flags; then
     exit 1
 fi
+# The release binary is a PGO build (SUPRAH_PGO=0 for a plain one), see scripts/release_build.sh.
+source scripts/release_build.sh
 
 # Step 1: Run all tests
 echo -e "\n${YELLOW}[1/6] Running tests...${NC}"
@@ -134,7 +136,7 @@ fi
 
 # Step 4: Build release binary
 echo -e "\n${YELLOW}[4/6] Compiling release binary...${NC}"
-cargo build --release
+suprah_release_build
 if [ $? -ne 0 ]; then
     echo -e "${RED}Error: Compilation failed!${NC}"
     rollback

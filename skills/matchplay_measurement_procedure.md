@@ -143,6 +143,9 @@ searches the corpus of `scripts/measure_stage0.py` at one and two threads (`scri
 and a second build uses the profile it wrote. The flags are those of `scripts/build_flags.sh`;
 `SUPRAH_TARGET_CPU=native` on top is for a binary that only has to run on the host that built it.
 It needs `llvm-profdata` of the Rust toolchain in use (`rustup component add llvm-tools`).
+`build_and_release.sh` builds every NNUE release this way (`scripts/release_build.sh`; `SUPRAH_PGO=0`
+builds a plain one), and `--bin rip-datagen --datagen-config <file>` builds the data generator from
+a short run with the game settings it will play.
 
 On v0.64.0-NNUE (x86-64 host with 16 threads, 2026-12-19, 200 positions at 500,000 nodes each)
 the PGO build searched the same tree as the plain build - 200 of 200 positions identical at
@@ -151,7 +154,7 @@ running on twelve threads alongside. `native` on top of PGO gained nothing on th
 and little under that load (10.9%); `native` without PGO read 1.2% on the idle host. The control
 of the plain build against itself read 0.0% idle and 0.7% under load.
 
-- **A PGO build is a deployment build**, for a bot or the data generator. The rule above holds:
+- **A PGO build is a deployment build**, for a release, a bot or the data generator. The rule above holds:
   a PGO candidate against a plain baseline measures the build. Variants of a measurement stay
   plain builds unless the build itself is the question.
 - **Never time a PGO build on its training corpus.** `scripts/measure_throughput.py` searches the
