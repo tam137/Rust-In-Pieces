@@ -136,6 +136,29 @@ git checkout -- Cargo.toml src/config.rs
 `build_and_release.sh` is the release pipeline and rewrites `CHANGELOG.md`; never use it for a
 throwaway variant. Plain `cargo build --release`, with the flags of `scripts/build_flags.sh` applied, is correct here.
 
+### Deployment Builds with PGO
+
+`scripts/build_pgo.sh` builds the engine with profile-guided optimisation: an instrumented build
+searches the corpus of `scripts/measure_stage0.py` at one and two threads (`scripts/pgo_train.py`),
+and a second build uses the profile it wrote. The flags are those of `scripts/build_flags.sh`;
+`SUPRAH_TARGET_CPU=native` on top is for a binary that only has to run on the host that built it.
+It needs `llvm-profdata` of the Rust toolchain in use (`rustup component add llvm-tools`).
+
+On v0.64.0-NNUE (x86-64 host with 16 threads, 2026-12-19, 200 positions at 500,000 nodes each, a
+data generator running alongside) the PGO build searched the same tree as the plain build - 200
+of 200 positions identical at depth 10 - in **9.5% less time per node**, and in 10.9% less with
+`native`.
+
+- **A PGO build is a deployment build**, for a bot or the data generator. The rule above holds:
+  a PGO candidate against a plain baseline measures the build. Variants of a measurement stay
+  plain builds unless the build itself is the question.
+- **Never time a PGO build on its training corpus.** `scripts/measure_throughput.py` searches the
+  same positions; time it on the opening pool with `scripts/measure_tree_size.py` instead.
+- **The profile belongs to the source it was made from.** The script makes it anew on every call
+  and nothing of it is committed.
+- Name a PGO variant like any other (`X.Y.Z-TAG` in `Cargo.toml` around the call, then
+  `git checkout -- Cargo.toml`).
+
 **Verify before spending hours:**
 
 ```bash
