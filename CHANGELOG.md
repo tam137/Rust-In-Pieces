@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 
 
+## [V0.64.1-NNUE] - 2026-12-19
+
+- **Profile-guided build (PGO):** `build_and_release.sh` now builds the release binary with
+  `scripts/build_pgo.sh` (instrumented build, a short training search, `llvm-profdata` merge, optimised
+  build; `SUPRAH_PGO=0` for a plain build). Needs `rustup component add llvm-tools`. The GitHub release
+  binaries built by CI stay plain x86-64-v3 builds.
+- **Search unchanged:** 200 of 200 search trees at depth 10 identical to v0.64.0-NNUE; 6.7% less time per
+  node on an idle 16-core x86-64 host (200 positions × 500k nodes), 6% less time in the census.
+- **Strength against v0.64.0-NNUE:** +15.3 Elo, paired 95% [+7.2, +23.5] at 1s + 150ms (SPRT [0, 5] H1,
+  2,520 games); +12.9 Elo, [+1.8, +23.9] at 10s + 1s (1,000 games); no time losses.
+- **Magic numbers are constants** instead of a seeded search at every start: identical attack tables,
+  start-up to `readyok` about 200 ms shorter.
+- `build_pgo.sh --bin rip-datagen --datagen-config <file>` builds the data generator from a short run of
+  its own. Procedure: `skills/matchplay_measurement_procedure.md` section 5.
+- Net unchanged: `r10mixh512w02` from v0.63.0-NNUE.
+
+
+
 ## [V0.64.0-NNUE] - 2026-12-15
 
 - **Lazy SMP: UCI option `Threads` (1-64, default 1).** Helper threads run their own iterative deepening
