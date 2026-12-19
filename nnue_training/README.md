@@ -390,7 +390,8 @@ $EDITOR rip-datagen.toml                     # source, data_dir, threads, games,
 - `DATAGEN_VERSION` (`src/datagen/mod.rs`) is raised whenever the same configuration and seed give
   different data; every log and manifest names it. A new embedded net always raises the minor version
   (1.3.0: net `r9mixh512w02` of v0.62.0-NNUE; 1.4.0: the layer-stack net `r10mixsh512w02sp3e-2`, built
-  with `--features layer-stack`). The text files go through `bullet-utils
+  with `--features layer-stack`). A patch version marks a new build with the same data (1.4.1: built
+  with `scripts/build_pgo.sh --bin rip-datagen`, byte-identical batches, faster). The text files go through `bullet-utils
   convert --from text`, `interleave` and `shuffle` before training (`scripts/build_set.sh`).
 
 ## 10. Provenance

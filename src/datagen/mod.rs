@@ -22,8 +22,9 @@ pub mod stats;
 /// Version of the data generator. Raise it whenever the same configuration and seed produce
 /// different data (the games, the recording rules, the format or a new embedded net - a new net
 /// raises the minor version), so every batch names the generator that made it; the engine
-/// version alone does not say that.
-pub const DATAGEN_VERSION: &str = "1.4.0";
+/// version alone does not say that. A patch version marks a new build that gives the same data
+/// (1.4.1: profile-guided build, byte-identical batches).
+pub const DATAGEN_VERSION: &str = "1.4.1";
 
 /// Commit the binary was built from (`build.rs`), or `unknown` outside a git checkout.
 pub fn engine_commit() -> &'static str {
